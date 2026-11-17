@@ -1509,10 +1509,16 @@ export async function getUnitPriceComparison(): Promise<UnitPriceGroup[]> {
     // 자사는 오늘 랭킹 진입 여부와 무관하게 전부 포함한다.
     // 랭킹에 못 든 제품이야말로 가격 저항을 의심해야 할 대상이다.
     // 카테고리는 과거 랭킹 이력에서 가장 최근 것을 쓴다.
-    const oursRows = await query<{
+    // 두 쿼리는 서로 독립인데 순차로 돌고 있었다. 자사 쪽이 90일치
+    // market_rankings(326만 행 / 833MB)를 훑어 혼자 3~8초를 쓰기 때문에,
+    // 8ms 짜리 경쟁사 쿼리를 그 뒤에 줄 세우면 그 시간이 그대로 더해진다.
+    // 둘을 같이 띄운다. (2026-11-18 실측: 이 함수 혼자 8.3초, 렌더 전체의 48%)
+    type UnitRow = {
       goods_no: string; goods_name: string; is_competitor: boolean
       price: number; volume: string; category_name: string; rank_position: number | null
-    }>(`
+    }
+    const [oursRows, rivalRows] = await Promise.all([
+      query<UnitRow>(`
       SELECT DISTINCT ON (p.goods_no)
         p.goods_no, p.goods_name, p.is_competitor, p.price, p.volume,
         mr.category_name,
@@ -1525,13 +1531,9 @@ export async function getUnitPriceComparison(): Promise<UnitPriceGroup[]> {
         AND mr.category_name <> '전체'
         AND mr.rank_date >= CURRENT_DATE - 90   -- 없으면 전체 이력을 훑는다
       ORDER BY p.goods_no, mr.rank_date DESC, mr.rank_position
-    `)
-
-    // 경쟁사는 현재 시장을 봐야 하므로 오늘 랭킹 기준
-    const rivalRows = await query<{
-      goods_no: string; goods_name: string; is_competitor: boolean
-      price: number; volume: string; category_name: string; rank_position: number | null
-    }>(`
+    `),
+      // 경쟁사는 현재 시장을 봐야 하므로 오늘 랭킹 기준
+      query<UnitRow>(`
       SELECT DISTINCT ON (p.goods_no, mr.category_name)
         p.goods_no, p.goods_name, p.is_competitor, p.price, p.volume,
         mr.category_name, mr.rank_position
@@ -1542,7 +1544,8 @@ export async function getUnitPriceComparison(): Promise<UnitPriceGroup[]> {
         AND mr.rank_date = (SELECT MAX(rank_date) FROM market_rankings)
         AND mr.category_name <> '전체'
       ORDER BY p.goods_no, mr.category_name, mr.rank_position
-    `)
+    `),
+    ])
 
     const rows = [...oursRows, ...rivalRows]
 

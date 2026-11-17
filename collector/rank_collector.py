@@ -63,7 +63,15 @@ def revalidate_vercel():
     # 나머지 수집기의 캐시 무효화가 전부 실패하고 있었다(오늘 하루 401 16건).
     # 매시간 도는 rank_collector 가 여기 포함돼 AI 요약 캐시도 안 채워졌다.
     secret = os.getenv('REVALIDATE_SECRET', '')
-    payload = json.dumps({'secret': secret}).encode() if secret else b'{}'
+    # purge=False: 캐시는 지우지 않고 AI 요약 워밍업만 시킨다.
+    # 이건 매시간 도는 수집기다. 캐시를 지우면 그 뒤 첫 방문자가 콜드 렌더를
+    # 통째로 맞는다(실측 DB 작업만 17초). 화면은 revalidate=300 이라 지우지
+    # 않아도 5분 안에 새 순위를 보여준다. 하루 4회 도는 pipeline 과
+    # promo_collector 는 기존대로 지운다 — 거기는 변화 폭이 크다.
+    body = {'purge': False}
+    if secret:
+        body['secret'] = secret
+    payload = json.dumps(body).encode()
     try:
         req = urllib.request.Request(
             f'{app_url}/api/revalidate',

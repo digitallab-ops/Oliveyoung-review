@@ -35,7 +35,15 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
   }
 
-  revalidatePath('/')
+  // revalidatePath 는 캐시를 '낡음' 으로 표시하는 게 아니라 **엔트리를 지운다**.
+  // 지워지면 stale-while-revalidate 가 내줄 게 없어서, 다음 방문자가 콜드 렌더를
+  // 통째로 기다린다(2026-11-18 실측: 렌더 경로 DB 작업만 17.1초).
+  // 매시 도는 rank_collector 까지 지우고 있어서 "처음 들어가면 20~30초" 가 났다.
+  // 페이지는 revalidate=300 이라 지우지 않아도 5분 안에 갱신된다.
+  // 그래서 잦은 수집기는 purge:false 로 부른다 — 캐시는 두고 AI 워밍업만 돌린다.
+  // 기본값은 true 라 body 를 안 보내던 기존 호출자는 동작이 그대로다.
+  const purge = body.purge !== false
+  if (purge) revalidatePath('/')
 
   // 수집 완료 직후 AI 캐시 워밍업 — 페이지 렌더 전에 DB에 결과 저장
   try {
