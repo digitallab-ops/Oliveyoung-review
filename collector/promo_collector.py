@@ -438,7 +438,16 @@ def run():
             else:
                 print(f'  dispCatNo 확인: {detected_catno}')
         else:
+            # 조용히 넘어가면 안 된다. 폴백 dispCatNo 는 지난 기획전 것이라
+            # 반드시 낡는다. 그게 아직 살아 있으면 '지난달 올영픽' 을 오늘 것으로
+            # 수집하고도 수집량 점검은 통과한다 — 0건이 아니기 때문이다.
+            # 2026-08~09 올영픽 두 달 공백이 이 모양이었다.
             print(f'  자동 탐색 실패 — fallback: {OLIVEPICK_CAT}')
+            send_alert(
+                f'[올영픽] dispCatNo 자동 탐색 실패 ({today})\n'
+                f'지난 기획전 값으로 폴백했습니다: {OLIVEPICK_CAT}\n'
+                f'오늘 수집된 올영픽이 이번 달 것이 맞는지 확인하세요.'
+            )
         active_catno = detected_catno or OLIVEPICK_CAT
         time.sleep(1)
 

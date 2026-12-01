@@ -40,7 +40,10 @@ param(
     [switch]$Force
 )
 
-$REPO = "C:\oliveyounginsight\Ollive0-CellFusionC-Review"
+# 저장소 위치를 박아 두면 옮기는 순간 전부 죽는다. 2026-12-01 에 그랬다 —
+# 저장소만 옮기고 이 줄이 남아 09:22 이후 수집기가 _common.ps1 을 못 찾아
+# 즉사했는데, 작업 스케줄러에는 로그만 쌓였다. 제 위치에서 구한다.
+$REPO = Split-Path $PSScriptRoot -Parent
 . "$REPO\scripts\_common.ps1"
 
 $STATE = "$LOG_DIR\cutover_state.json"
@@ -49,7 +52,8 @@ $STATE = "$LOG_DIR\cutover_state.json"
 #
 # ⚠️ 이름이 OY_ 로 시작하지 않는 것도 우리 것이다.
 #    CP_*(쿠팡 8개)·Naver_*(2개) 는 작업 이름만 다를 뿐
-#    c:\oliveyounginsight\Ollive0-CellFusionC-Review 에서 collector.* 를 돌린다
+#    이 저장소(C:\loki_project\oliveyounginsight\Ollive0-CellFusionC-Review)에서
+#    collector.* 를 돌린다
 #    = 우리 .env 를 읽는다 = 12/19 에 옮기는 바로 그 DB 에 쓴다.
 #    빠뜨리면 덤프 도중에 버려질 옛 DB 로 들어가고, 그 데이터는 새 DB 에 없다.
 #    특히 CP_Rank_1800 / CP_Summarizer_PM 은 18:00, Naver_Collector_PM 은 21:00 —
@@ -68,8 +72,15 @@ $TASKS = @(
   "CP_Rank_0000",     "CP_Rank_0600",  "CP_Rank_1200", "CP_Rank_1800",
   "CP_Summarizer_AM", "CP_Summarizer_PM",
   # ── 네이버 2개 — collector.naver_collector
-  "Naver_Collector_AM", "Naver_Collector_PM"
+  "Naver_Collector_AM", "Naver_Collector_PM",
+  # ── 전성분 1개 — collector.ingredient_collector
+  "OY_IngredientCollector"
 )
+
+# 우리 작업이지만 DB 를 건드리지 않아 멈출 이유가 없는 것들.
+# 아래 대조에서 '목록에 없는 작업' 으로 울리지 않게 여기에 적는다.
+# OY_MigrationReminder 는 슬랙으로 일정만 알린다 — 오히려 컷오버 날 돌아야 한다.
+$NO_DB_TASKS = @("OY_MigrationReminder")
 
 Write-Host "=== 컷오버 1단계: 멈추기 ===" -ForegroundColor Cyan
 Write-Host "시각: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') KST`n"
@@ -89,6 +100,26 @@ if ($missing) {
     Write-Host "!! 확인하고 `$TASKS 를 고쳐라. 알고 넘어가려면 -Force 를 줘라.`n" -ForegroundColor Yellow
     if (-not $Force) { exit 1 }
     Write-Host "   -Force 다. 위 $($missing.Count)개를 빼고 진행한다.`n" -ForegroundColor Yellow
+}
+
+# ── 반대 방향도 본다: $TASKS 에 없는 우리 작업이 스케줄러에 있나 ──
+# 위 점검은 '적어 둔 이름이 사라졌나' 만 본다. 나중에 수집기를 하나 더 걸면
+# 이 목록에 안 적히고, 그러면 컷오버 날 혼자 살아남아 옛 DB 에 쓴다.
+# 그 데이터는 새 DB 에 없다. 목록이 손으로 관리되는 한 반드시 어긋나므로
+# 기계가 대조한다. 남의 DB 를 쓰는 CmsLab_*/CMSLab_* 는 일부러 뺀다.
+$known = [System.Collections.Generic.HashSet[string]]::new(
+    [string[]]($TASKS + $NO_DB_TASKS), [System.StringComparer]::OrdinalIgnoreCase)
+$strays = @(Get-ScheduledTask -ErrorAction SilentlyContinue |
+            Where-Object { $_.TaskName -match '^(OY_|CP_|Naver_)' -and
+                           $_.TaskName -notlike 'CmsLab_*' -and
+                           -not $known.Contains($_.TaskName) } |
+            Select-Object -ExpandProperty TaskName | Sort-Object)
+if ($strays) {
+    Write-Host "!! `$TASKS 에 없는 우리 작업 $($strays.Count)개 — $($strays -join ', ')" -ForegroundColor Red
+    Write-Host "!! 이대로 두면 컷오버 중에도 돌면서 옛 DB 에 쓴다." -ForegroundColor Red
+    Write-Host "!! `$TASKS 에 추가해라. 우리 것이 아니라면 -Force 로 넘겨라.`n" -ForegroundColor Yellow
+    if (-not $Force) { exit 1 }
+    Write-Host "   -Force 다. 위 $($strays.Count)개를 남겨 둔 채 진행한다.`n" -ForegroundColor Yellow
 }
 
 Write-Host "① 작업 스케줄러 정지 — 대상 $($state.Count)개"
