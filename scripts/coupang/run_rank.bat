@@ -1,6 +1,6 @@
-@echo off
+﻿@echo off
 chcp 65001 > nul
-cd /d "c:\oliveyounginsight\Ollive0-CellFusionC-Review"
+cd /d "%~dp0..\.."
 
 set PYTHONIOENCODING=utf-8
 for /f "tokens=2 delims==" %%I in ('wmic os get localdatetime /value') do set DT=%%I

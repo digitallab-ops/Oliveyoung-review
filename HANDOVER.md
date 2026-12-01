@@ -13,7 +13,7 @@
 | 항목 | 값 |
 |---|---|
 | 서버 | Windows Server (사내) |
-| 경로 | `C:\oliveyounginsight\Ollive0-CellFusionC-Review` |
+| 경로 | `C:\loki_project\oliveyounginsight\Ollive0-CellFusionC-Review` |
 | 파이썬 | `venv\Scripts\python.exe` (3.12) |
 | 스케줄러 | Windows 작업 스케줄러 |
 | DB | Supabase PostgreSQL (서울 리전), 스키마 `oliveyoung` / `coupang` / `naver` |
@@ -65,7 +65,7 @@
 
 ```powershell
 $a = New-ScheduledTaskAction -Execute "powershell.exe" `
-     -Argument '-NoProfile -ExecutionPolicy Bypass -File "C:\oliveyounginsight\Ollive0-CellFusionC-Review\scripts\run_sentinel.ps1"'
+     -Argument '-NoProfile -ExecutionPolicy Bypass -File "C:\loki_project\oliveyounginsight\Ollive0-CellFusionC-Review\scripts\run_sentinel.ps1"'
 $t = New-ScheduledTaskTrigger -Daily -At 10:00
 Register-ScheduledTask -TaskName "OY_Sentinel" -Action $a -Trigger $t -RunLevel Highest
 ```
@@ -82,7 +82,7 @@ Register-ScheduledTask -TaskName "OY_Sentinel" -Action $a -Trigger $t -RunLevel 
 파수꾼은 종료 코드가 아니라 **결과 데이터**를 봅니다.
 
 ```powershell
-cd C:\oliveyounginsight\Ollive0-CellFusionC-Review
+cd C:\loki_project\oliveyounginsight\Ollive0-CellFusionC-Review
 venv\Scripts\python.exe -m collector.sentinel                # 전체 (17개 항목)
 venv\Scripts\python.exe -m collector.sentinel olivepick      # 특정 단계만
 venv\Scripts\python.exe -m collector.sentinel --no-notify    # 슬랙 발송 없이 확인만
@@ -486,7 +486,7 @@ python -m collector.detail_page_webexport --src <발행본.html>
 ### 수동 수집
 
 ```powershell
-cd C:\oliveyounginsight\Ollive0-CellFusionC-Review
+cd C:\loki_project\oliveyounginsight\Ollive0-CellFusionC-Review
 $env:PYTHONUTF8=1; $env:PYTHONIOENCODING="utf-8"   # 한글 깨짐 방지, 항상 먼저
 
 venv\Scripts\python.exe -m collector.rank_collector
