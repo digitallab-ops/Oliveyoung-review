@@ -435,7 +435,17 @@ def _strip_nul(s) -> str:
     return s
 
 
-def insert_review(review: dict, goods_no: str, conn=None):
+def insert_review(review: dict, goods_no: str, conn=None) -> bool:
+    """리뷰 한 건 적재. 실제로 행이 들어갔으면 True, 중복으로 버려졌으면 False.
+
+    reviews 에는 고유 인덱스가 둘이다.
+        reviews_pkey       (review_id)
+        reviews_unique_idx (goods_no, COALESCE(content,''), COALESCE(created_at,''))
+    ON CONFLICT 에 타겟을 안 줬으므로 둘 다에 걸린다. 즉 review_id 가 새로워도
+    같은 상품에 같은 날짜·같은 본문("좋아요" 류)이면 조용히 버려진다.
+    호출부가 이걸 구분하지 못해 로그가 실제 적재량의 10배를 '저장'이라고 찍었다
+    (2026-11-26 실측: 로그 '신규 251개 저장' vs 그 시각 DB 적재 26행).
+    """
     profile = review.get("profileDto") or {}
     trouble = json.dumps(profile.get("skinTrouble", []), ensure_ascii=False)
     has_photo = bool(review.get("imageList")) or bool(review.get("photoReviewYn"))
@@ -459,11 +469,14 @@ def insert_review(review: dict, goods_no: str, conn=None):
     if conn is not None:
         with conn.cursor() as cur:
             cur.execute(sql, params)
+            return cur.rowcount > 0
     else:
         with get_conn() as c:
             with c.cursor() as cur:
                 cur.execute(sql, params)
+                inserted = cur.rowcount > 0
             c.commit()
+            return inserted
 
 
 def get_existing_review_ids(conn=None) -> set[int]:

@@ -19,7 +19,7 @@ if ($running) {
 if (-not (Test-Path "$REPO\logs")) { New-Item -ItemType Directory -Path "$REPO\logs" | Out-Null }
 
 Write-Host "슬랙 봇 시작"
-Start-Process -FilePath "$REPOenv\Scripts\python.exe" `
+Start-Process -FilePath "$REPO\venv\Scripts\python.exe" `
     -ArgumentList "slack-bot/bot.py" `
     -WorkingDirectory $REPO `
     -RedirectStandardOutput $LOG `

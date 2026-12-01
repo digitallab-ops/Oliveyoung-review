@@ -84,28 +84,57 @@ CHECKS: list[Check] = [
         # '지금 없다'가 아니라 '최근까지 있다가 빠졌다'를 본다. 단종된 상품까지
         # 세면 매일 같은 숫자가 울려 아무도 안 보게 된다. 3~10일 창이라
         # 새로 빠진 것만 잡히고, 10일이 지나면 저절로 조용해진다.
-        sql="""WITH last_seen AS (
-                 SELECT mr.goods_no, MAX(mr.rank_date) AS d
+        #
+        # '랭크됐다'를 하루 1스냅샷으로 세면 안 된다. market_rankings 는 매시간
+        # Top100 을 찍으므로(카테고리당 하루 24스냅샷) 90~100위 경계에서 두세 시간
+        # 스친 것도 "그날 랭킹에 있었다"가 된다. 그러면 한 번 스치는 것 자체가
+        # 3일 뒤 경보를 보장한다 — 스친 날이 MAX(rank_date) 가 되기 때문이다.
+        # 2026-11-25 실측: 현행 기준 7건 중 6건이 이 경우였고(마지막 랭크일에
+        # 24번 중 2~3번, 76~99위), 3일 이상 공백 248건 중 216건(87%)이 결국
+        # 랭킹에 복귀했다. 그중 147건은 경보 창(3~10일) 안에서 돌아왔다.
+        #
+        # 그래서 하루 6스냅샷(≈6시간) 이상 머문 날만 '랭크됨'으로 치고,
+        # 그렇게 머문 날이 최근 40일 중 6일 이상인 '안정 랭커'만 이탈 판정 대상에 둔다.
+        # 같은 날 실측으로 문턱값을 골랐다 — 6스냅/10일은 조용하지만 진짜 하락
+        # (아쿠아티카 쿨링 썬스크린: 10월 일평균 5.9스냅샷·69위 → 11월 2.8스냅샷·85위)
+        # 까지 놓쳤고, 6스냅/6일은 그것만 남기고 노이즈 6건을 걷어냈다.
+        sql="""WITH solid AS (
+                 SELECT mr.goods_no, mr.rank_date
                  FROM market_rankings mr
                  JOIN products p ON p.goods_no = mr.goods_no
                  WHERE p.is_competitor = false
-                 GROUP BY mr.goods_no
+                 GROUP BY mr.goods_no, mr.rank_date
+                 HAVING COUNT(*) >= 6
+               ), last_seen AS (
+                 SELECT goods_no, MAX(rank_date) AS d,
+                        COUNT(*) FILTER (WHERE rank_date > CURRENT_DATE - 40) AS solid_days
+                 FROM solid
+                 GROUP BY goods_no
                )
                SELECT COUNT(*) FROM last_seen
-               WHERE d <= CURRENT_DATE - 3 AND d >= CURRENT_DATE - 10""",
+               WHERE d <= CURRENT_DATE - 3 AND d >= CURRENT_DATE - 10
+                 AND solid_days >= 6""",
         threshold=0, mode='max', unit='개',
-        hint='최근 랭킹에 있다가 빠진 자사 상품. 단종이면 무시, 아니면 노출·가격·리뷰를 보라',
-        detail_sql=r"""WITH last_seen AS (
-                        SELECT mr.goods_no, MAX(mr.rank_date) AS d
+        hint='랭킹에 꾸준히(하루 6시간+) 머물다 빠진 자사 상품. 단종이면 무시, 아니면 노출·가격·리뷰를 보라',
+        detail_sql=r"""WITH solid AS (
+                        SELECT mr.goods_no, mr.rank_date
                         FROM market_rankings mr
                         JOIN products p ON p.goods_no = mr.goods_no
                         WHERE p.is_competitor = false
-                        GROUP BY mr.goods_no
+                        GROUP BY mr.goods_no, mr.rank_date
+                        HAVING COUNT(*) >= 6
+                      ), last_seen AS (
+                        SELECT goods_no, MAX(rank_date) AS d,
+                               COUNT(*) FILTER (WHERE rank_date > CURRENT_DATE - 40) AS solid_days
+                        FROM solid
+                        GROUP BY goods_no
                       )
-                      SELECT (CURRENT_DATE - ls.d)::text || '일째',
+                      SELECT (CURRENT_DATE - ls.d)::text || '일째 (40일 중 '
+                             || ls.solid_days::text || '일 체류)',
                              LEFT(REGEXP_REPLACE(p.goods_name, '\[[^]]*\]', '', 'g'), 32)
                       FROM last_seen ls JOIN products p ON p.goods_no = ls.goods_no
                       WHERE ls.d <= CURRENT_DATE - 3 AND ls.d >= CURRENT_DATE - 10
+                        AND ls.solid_days >= 6
                       ORDER BY ls.d""",
     ),
     Check(

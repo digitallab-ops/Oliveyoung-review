@@ -9,4 +9,12 @@ if not exist logs mkdir logs
 
 echo [%date% %time%] coupang summarizer start >> %LOG_FILE%
 "c:\oliveyounginsight\Ollive0-CellFusionC-Review\venv\Scripts\python.exe" -u -m collector.coupang_summarizer >> %LOG_FILE% 2>&1
-echo [%date% %time%] coupang summarizer done >> %LOG_FILE%
+set RC=%ERRORLEVEL%
+echo [%date% %time%] coupang summarizer done (exit=%RC%) >> %LOG_FILE%
+
+rem A .bat returns the exit code of its LAST command. Ending on "echo"
+rem always returns 0, so python failures looked like success in Task
+rem Scheduler. collector/coupang_rank.py raises sys.exit(7) when it
+rem collects nothing (bot-blocked) - that 7 was swallowed here until
+rem 2026-11-23. See docs/migration_checklist.md.
+exit /b %RC%

@@ -199,16 +199,42 @@ def fetch_brand_products_requests(brand_code: str) -> list[dict]:
     return products
 
 
+# 직전 fetch_new_review_ids 가 3개 정렬 '전부' 429/5xx/무응답으로 끝났는가.
+#
+# 반환값으로 돌려주면 시그니처가 바뀌어 competitor_pipeline.py 가 깨진다
+# (fetch_new_review_ids 는 거기서도 쓴다). 그래서 모듈 전역으로 둔다.
+#
+# 왜 필요한가: 지금은 '신규 리뷰가 없다'와 '사이트가 나를 막았다'가 둘 다
+# 빈 리스트로 돌아와 구분이 안 됐다. 그래서 수집기는 차단당한 줄 모르고
+# 상품 46개를 끝까지 하나씩 갈아넣었다 — 상품당 3정렬 × 4재시도 ≈ 48초,
+# 46개면 약 37분. 제한이 36분이라 429 가 시작되면 타임아웃이 산수적으로 확정이다
+# (실측: 로그 31일 중 22일에 최소 1회 강제 종료).
+_LAST_FETCH_BLOCKED = False
+
+# '차단으로 칠' 상태 코드. cf_request_with_retries 가 재시도를 다 쓴 뒤에도
+# 이 코드가 남아 있으면 일시적 흔들림이 아니라 막힌 것이다.
+retry_statuses_for_block = {429, 500, 502, 503, 504}
+
+# 연속 몇 개 상품이 전멸하면 그 run 을 접을 것인가.
+# 상품 하나가 전멸하는 데 약 48초가 드니 3개 = 약 2.5분이다. 1~2개는 일시적
+# 흔들림일 수 있어 통과시키고, 3개 연속이면 사이트가 막은 것으로 본다.
+MAX_BLOCKED_STREAK = 3
+
+
 def fetch_new_review_ids(goods_no: str, existing_ids: set, size: int = 50) -> list[int]:
     """cursor 엔드포인트로 신규 리뷰 ID 수집.
     - USEFUL_SCORE_DESC + RATING_DESC + RATING_ASC 3개 정렬로 수집
     - 각 정렬당 최대 500개, 3개 합산 최대 ~1,300개 고유 리뷰
     - RATING_DESC/ASC는 서로 겹침 0, USEFUL과도 ~70% 비겹침
+
+    부수효과: 3개 정렬이 전부 429/5xx/무응답이면 _LAST_FETCH_BLOCKED 를 True 로 둔다.
     """
+    global _LAST_FETCH_BLOCKED
     url = "https://m.oliveyoung.co.kr/review/api/v2/reviews/cursor"
     sort_types = ["USEFUL_SCORE_DESC", "RATING_DESC", "RATING_ASC"]
     seen_this_run = set()
     new_ids = []
+    blocked_sorts = 0
 
     for sort_type in sort_types:
         cursor_id = None
@@ -237,11 +263,18 @@ def fetch_new_review_ids(goods_no: str, existing_ids: set, size: int = 50) -> li
 
             if res is None:
                 print(f"    cursor API 응답 없음 ({sort_type}) -스킵")
+                # 재시도를 다 쓰고도 응답이 없었다 = 사이트가 우리를 안 받아준다
+                if page == 0:
+                    blocked_sorts += 1
                 break
 
             if res.status_code != 200:
                 print(f"    cursor API {res.status_code} ({sort_type}) -스킵")
                 # 429(과도한 요청)은 이미 재시도 로직으로 다뤄졌으므로 여기서는 건너뜀
+                # 단, 첫 페이지부터 막혔으면 '이 정렬은 전멸'로 센다. 이미 몇 페이지
+                # 받아온 뒤 끊긴 건 부분 성공이라 차단으로 치지 않는다.
+                if page == 0 and res.status_code in retry_statuses_for_block:
+                    blocked_sorts += 1
                 break
 
             body = res.json()
@@ -270,6 +303,7 @@ def fetch_new_review_ids(goods_no: str, existing_ids: set, size: int = 50) -> li
 
         time.sleep(random.uniform(1.0, 1.5))
 
+    _LAST_FETCH_BLOCKED = (blocked_sorts == len(sort_types))
     return new_ids
 
 
@@ -310,12 +344,27 @@ def run():
         # 2단계: 신규 리뷰만 수집
         existing_ids = get_existing_review_ids(conn=conn)
         print(f"\n[2/3] 리뷰 수집 시작 (기존 {len(existing_ids)}개 스킵)\n")
-        total_new = 0
+        total_new = 0      # DB 에 실제로 들어간 행 수
+        total_dup = 0      # 고유 인덱스에 걸려 버려진 수
+        blocked_streak = 0
+        blocked_abort = False
 
         for i, product in enumerate(products):
             goods_no = product["goods_no"]
             name = product["goods_name"][:30] if product["goods_name"] else goods_no
             new_ids = fetch_new_review_ids(goods_no, existing_ids)
+
+            if _LAST_FETCH_BLOCKED:
+                blocked_streak += 1
+                if blocked_streak >= MAX_BLOCKED_STREAK:
+                    print(f"\n  [중단] 연속 {blocked_streak}개 상품이 3개 정렬 모두 "
+                          f"429/무응답 — 올리브영이 요청을 막고 있다.")
+                    print(f"  {i+1}/{len(products)} 에서 접는다. "
+                          f"남은 상품은 다음 run 이 이어받는다.")
+                    blocked_abort = True
+                    break
+            else:
+                blocked_streak = 0
 
             if not new_ids:
                 continue
@@ -324,21 +373,35 @@ def run():
             for review_id in new_ids:
                 detail = fetch_review_detail(review_id)
                 if detail:
-                    insert_review(detail, goods_no, conn=conn)
+                    if insert_review(detail, goods_no, conn=conn):
+                        total_new += 1
+                    else:
+                        total_dup += 1
+                    # 적재되지 않았어도(내용 중복) 본 ID 는 기억해 둔다.
+                    # 안 그러면 매 run 마다 같은 리뷰를 다시 받아온다.
                     existing_ids.add(review_id)
-                    total_new += 1
                 time.sleep(random.uniform(0.5, 1.0))
 
             time.sleep(random.uniform(1.5, 2.5))
 
-        print(f"\n[3/3] 완료 -신규 {total_new}개 저장")
+        # total_new 는 '시도한 수'가 아니라 '실제로 들어간 행 수'다.
+        # 중복으로 버려진 수를 같이 찍어야 로그만 보고도 어긋남을 알 수 있다.
+        dup_note = f" (내용 중복 {total_dup}개 제외)" if total_dup else ""
+        print(f"\n[3/3] 완료 -신규 {total_new}개 저장{dup_note}")
         print("  → 인사이트 스냅샷 저장 중...")
         snapshot_insights(total_new, conn=conn)
         print("  → 스냅샷 저장 완료")
         revalidate_vercel()
+
+        # 차단으로 접었으면 성공이 아니다. 비0 으로 끝내야 _common.ps1 이
+        # 실패로 잡고 슬랙에 '왜' 가 담긴 줄을 보낸다. 36분 타임아웃 메시지보다
+        # 쓸모 있다.
+        if blocked_abort:
+            return 7
+        return 0
     finally:
         conn.close()
 
 
 if __name__ == "__main__":
-    run()
+    sys.exit(run() or 0)
