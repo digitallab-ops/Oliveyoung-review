@@ -5,10 +5,13 @@
 """
 """초안 생성기용 데이터 — 유형별 구성 칸 + 칸마다 붙일 실제 사례."""
 import sys, os, io, json, statistics
+import os as _os
+# 저장소 경로를 박아 두면 옮기는 순간 죽는다(2026-12-01). 제 위치에서 구한다.
+_REPO = _os.path.dirname(_os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))))
 from collections import Counter, defaultdict
-sys.path.insert(0, r'C:\oliveyounginsight\Ollive0-CellFusionC-Review')
+sys.path.insert(0, _REPO)
 from dotenv import load_dotenv
-load_dotenv(r'C:\oliveyounginsight\Ollive0-CellFusionC-Review\.env')
+load_dotenv(_os.path.join(_REPO, '.env'))
 from db.schema import get_conn
 from collector.detail_page_library import (
     _load, _appeal_terms, _brand, _clean, _is_lettering, _norm)

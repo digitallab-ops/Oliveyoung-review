@@ -6,7 +6,10 @@
 #
 # 부팅 시 + 10분마다 실행한다. 이미 떠 있으면 아무것도 하지 않으므로
 # 중복 실행이 생기지 않는다(소켓 모드는 중복 연결하면 메시지가 갈린다).
-$REPO = "C:\oliveyounginsight\Ollive0-CellFusionC-Review"
+# 저장소 위치를 박아 두면 옮기는 순간 전부 죽는다. 2026-12-01 에 그랬다 —
+# 저장소만 옮기고 이 줄이 남아 09:22 이후 수집기가 _common.ps1 을 못 찾아
+# 즉사했는데, 작업 스케줄러에는 로그만 쌓였다. 제 위치에서 구한다.
+$REPO = Split-Path $PSScriptRoot -Parent
 $LOG  = "$REPO\logs\slackbot.log"
 
 $running = Get-CimInstance Win32_Process -Filter "Name like '%python%'" |

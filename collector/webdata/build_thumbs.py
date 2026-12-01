@@ -6,9 +6,12 @@
 """해부 대상 4개 상품의 이미지를 아티팩트용 base64로 줄인다."""
 import sys, os, io, json, base64
 import os as _os
-sys.path.insert(0, r'C:\oliveyounginsight\Ollive0-CellFusionC-Review')
+# 저장소 경로를 박아 두면 옮기는 순간 죽는다(2026-12-01). 제 위치에서 구한다.
+_REPO = _os.path.dirname(_os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))))
+import os as _os
+sys.path.insert(0, _REPO)
 from dotenv import load_dotenv
-load_dotenv(r'C:\oliveyounginsight\Ollive0-CellFusionC-Review\.env')
+load_dotenv(_os.path.join(_REPO, '.env'))
 from db.schema import get_conn
 from PIL import Image
 

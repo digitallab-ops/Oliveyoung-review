@@ -34,7 +34,10 @@ param(
     [switch]$Move
 )
 
-$REPO = "C:\oliveyounginsight\Ollive0-CellFusionC-Review"
+# 저장소 위치를 박아 두면 옮기는 순간 전부 죽는다. 2026-12-01 에 그랬다 —
+# 저장소만 옮기고 이 줄이 남아 09:22 이후 수집기가 _common.ps1 을 못 찾아
+# 즉사했는데, 작업 스케줄러에는 로그만 쌓였다. 제 위치에서 구한다.
+$REPO = Split-Path $PSScriptRoot -Parent
 . "$REPO\scripts\_common.ps1"
 
 $STATE = "$LOG_DIR\cutover_state.json"

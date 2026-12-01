@@ -5,10 +5,13 @@
 """
 """생성기 추가분 — 인증마크 · 분류 기준 · 소구어 후보."""
 import sys, os, io, json
+import os as _os
+# 저장소 경로를 박아 두면 옮기는 순간 죽는다(2026-12-01). 제 위치에서 구한다.
+_REPO = _os.path.dirname(_os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))))
 from collections import Counter, defaultdict
-sys.path.insert(0, r'C:\oliveyounginsight\Ollive0-CellFusionC-Review')
+sys.path.insert(0, _REPO)
 from dotenv import load_dotenv
-load_dotenv(r'C:\oliveyounginsight\Ollive0-CellFusionC-Review\.env')
+load_dotenv(_os.path.join(_REPO, '.env'))
 from db.schema import get_conn
 from collector.detail_page_library import _load, _appeal_terms
 from collector.detail_page_analyzer import ROLES, COPY_TYPES, VISUAL_TYPES, EVIDENCE_TYPES
