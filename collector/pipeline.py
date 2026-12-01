@@ -147,15 +147,44 @@ HEADERS_API = {
 }
 
 
+class BrandFeedBlocked(RuntimeError):
+    """브랜드관 상품 목록을 받지 못했다.
+
+    '상품이 0개다' 와 '못 받았다' 를 빈 리스트 하나로 뭉뚱그리면 안 된다.
+    전자는 있을 수 없는 일이고 후자는 차단이다. 섞으면 조용히 넘어간다.
+    """
+
+
+def _as_float(tag) -> float | None:
+    if not tag:
+        return None
+    try:
+        return float(tag.text.strip())
+    except ValueError:
+        return None
+
+
 def fetch_brand_products_requests(brand_code: str) -> list[dict]:
-    """requests로 브랜드 상품 목록 수집 (GitHub Actions용 -Playwright 불필요)"""
+    """브랜드관 상품 목록 수집.
+
+    이름에 requests 가 남아 있지만 실제로는 리뷰 수집과 같은 경로
+    (cf_request_with_retries) 를 탄다. 맨 requests 로는 403 이다.
+
+    2026-05-07 ~ 2026-12-01, 이 함수만 맨 requests 를 써서 7개월간 403 이었다.
+    그런데 403 이면 호출부가 DB 기존 목록으로 조용히 폴백해 exit 0 으로 끝났다.
+    리뷰는 그 46개 안에서 계속 들어왔으므로 파수꾼의 '신선도'·'수집량' 점검도
+    전부 통과했다. 그동안 올리브영에 올라온 신제품 11종은 한 건도 안 모았다.
+
+    그래서 두 가지를 바꿨다.
+      - 요청을 리뷰와 같은 경로로 보낸다 (403 이면 지문을 바꿔 재시도한다).
+      - 못 받으면 예외를 던진다. 호출부가 '못 받았다' 를 알고 비0 으로 끝낸다.
+    """
     from bs4 import BeautifulSoup
 
     url = "https://www.oliveyoung.co.kr/store/display/getBrandShopDetailGoodsPagingAjax.do"
-    products = []
+    products: list[dict] = []
     page = 1
 
-    # GitHub Actions IP는 일반적으로 접근 가능, 안되면 Playwright fallback
     while True:
         params = {
             "onlBrndCd": brand_code,
@@ -166,35 +195,49 @@ def fetch_brand_products_requests(brand_code: str) -> list[dict]:
             "rowsPerPage": 24,
             "trackingCd": "",
         }
-        res = requests.get(url, params=params, headers=HEADERS_WEB, timeout=15)
+        res = cf_request_with_retries("GET", url, max_retries=4, params=params,
+                                      headers=HEADERS_WEB, timeout=15)
 
+        if res is None:
+            raise BrandFeedBlocked(f"브랜드 페이지 {page} 무응답")
         if res.status_code != 200:
-            print(f"  브랜드 페이지 {res.status_code} -DB 기존 상품 목록 사용")
-            break
+            raise BrandFeedBlocked(f"브랜드 페이지 {page} HTTP {res.status_code}")
 
         soup = BeautifulSoup(res.content, "html.parser")
         items = soup.select("li[data-goods-idx]")
         if not items:
+            # 1페이지부터 비면 선택자가 낡은 것이다. 브랜드관 상품이 0개일 리 없다.
+            if page == 1:
+                raise BrandFeedBlocked("브랜드 페이지 1 에 상품이 없다 — 선택자가 바뀐 듯하다")
             break
 
         for item in items:
-            a_tag = item.select_one("a[data-ref-goodsNo]")
+            # BeautifulSoup 은 속성 이름을 소문자로 바꾼다. 원래 코드가 쓰던
+            # a_tag["data-ref-goodsNo"] 는 KeyError 다 — 403 을 고쳐도 여기서 죽었다.
+            # CSS 선택자는 대소문자를 안 가려서 통과하고, 다음 줄에서 터진다.
+            a_tag = item.select_one("a[data-ref-goodsno]")
+            if not a_tag:
+                continue
+            goods_no = a_tag.attrs.get("data-ref-goodsno") or a_tag.attrs.get("data-ref-goodsNo")
+            if not goods_no:
+                continue
             name_tag = item.select_one(".prod-name")
-            rating_tag = item.select_one(".point")
             count_tag = item.select_one(".num")
-            if a_tag:
-                products.append({
-                    "goods_no": a_tag["data-ref-goodsNo"],
-                    "goods_name": name_tag.text.strip() if name_tag else "",
-                    "rating": float(rating_tag.text.strip()) if rating_tag else None,
-                    "review_count": count_tag.text.strip("()") if count_tag else "0",
-                })
+            products.append({
+                "goods_no": goods_no,
+                "goods_name": name_tag.text.strip() if name_tag else "",
+                "rating": _as_float(item.select_one(".point")),
+                "review_count": count_tag.text.strip().strip("()") if count_tag else "0",
+            })
 
         print(f"  브랜드 페이지 {page}: {len(items)}개")
         page += 1
         time.sleep(random.uniform(1.0, 2.0))
         if len(items) < 24:
             break
+
+    if not products:
+        raise BrandFeedBlocked("페이지는 받았는데 상품을 하나도 못 읽었다")
 
     return products
 
@@ -333,13 +376,18 @@ def run():
 
         # 1단계: 브랜드 상품 목록
         print("[1/3] 브랜드 상품 목록 수집 중...")
-        products = fetch_brand_products_requests(BRAND_CODE)
-        if products:
+        feed_error = ""
+        try:
+            products = fetch_brand_products_requests(BRAND_CODE)
             upsert_products(products, conn=conn)
             print(f"  → {len(products)}개 상품 업서트 완료")
-        else:
+        except BrandFeedBlocked as e:
+            # 목록을 못 받았어도 리뷰 수집은 돌린다 — 아는 상품만이라도 모으는 게 낫다.
+            # 다만 이 run 은 성공이 아니다. 신제품이 통째로 빠진 채로 끝나기 때문이다.
+            feed_error = str(e)
             products = get_all_products(conn=conn)
-            print(f"  → DB 기존 {len(products)}개 상품 사용")
+            print(f"  [경고] 브랜드관 목록을 못 받았다: {feed_error}")
+            print(f"  DB 기존 {len(products)}개로 진행한다 — 새로 올라온 상품은 이 run 에서 안 잡힌다.")
 
         # 2단계: 신규 리뷰만 수집
         existing_ids = get_existing_review_ids(conn=conn)
@@ -398,6 +446,11 @@ def run():
         # 쓸모 있다.
         if blocked_abort:
             return 7
+        # 리뷰는 들어왔지만 대상 목록이 안 갱신됐다. 이걸 0 으로 끝내면
+        # 2026-05 부터 7개월간 그랬던 것처럼 아무도 모르게 굳는다.
+        if feed_error:
+            print(f"\n[실패] 상품 목록을 갱신하지 못했다 — {feed_error}")
+            return 8
         return 0
     finally:
         conn.close()

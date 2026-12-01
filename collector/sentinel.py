@@ -238,6 +238,24 @@ CHECKS: list[Check] = [
 
     # ── 리뷰 ──
     Check(
+        # 들어오는 물만 보고 수도관이 어디 꽂혔는지는 안 봤다.
+        # 아래 두 점검은 '리뷰가 들어왔나'만 묻는다. 수집 대상 목록이 굳어도
+        # 그 안에서 리뷰는 계속 들어오므로 둘 다 통과한다. 실제로 브랜드관
+        # 상품 목록이 2026-05-07 부터 403 으로 7개월간 갱신되지 않는 동안
+        # 파수꾼 25개 점검 중 어느 것도 울리지 않았고, 그사이 올라온 신제품
+        # 11종은 리뷰가 한 건도 안 모였다. 그래서 '분모' 를 따로 본다.
+        stage='review', label='자사 상품 목록 갱신',
+        sql="""SELECT COALESCE(CURRENT_DATE - MAX(last_seen), 999)
+               FROM products WHERE is_competitor = false""",
+        threshold=3, mode='max', unit='일 경과',
+        hint='pipeline 1단계 — 올리브영 브랜드관 상품 목록. 매 run 마다 last_seen 이 '
+             '오늘로 갱신돼야 한다. 멈춰 있으면 목록을 못 받고 DB 기존 목록으로 '
+             '폴백 중이다 — logs/collector_pipeline_*.log 에서 "브랜드관 목록을 못 받았다" 를 찾아보라',
+        detail_sql="""SELECT last_seen::text, COUNT(*)::text || '개'
+                      FROM products WHERE is_competitor = false
+                      GROUP BY 1 ORDER BY 1 DESC LIMIT 5""",
+    ),
+    Check(
         stage='review', label='리뷰 수집 신선도',
         sql="SELECT COALESCE(CURRENT_DATE - MAX(collected_at)::date, 999) FROM reviews",
         threshold=2, mode='max', unit='일 경과',

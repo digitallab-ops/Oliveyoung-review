@@ -411,13 +411,22 @@ def upsert_products(products: list[dict], conn=None):
         with c.cursor() as cur:
             for p in products:
                 cur.execute("""
-                    INSERT INTO products (goods_no, goods_name, rating, review_count, first_seen, last_seen)
-                    VALUES (%s, %s, %s, %s, CURRENT_DATE, CURRENT_DATE)
+                    INSERT INTO products (goods_no, goods_name, rating, review_count,
+                                          first_seen, last_seen, is_competitor)
+                    VALUES (%s, %s, %s, %s, CURRENT_DATE, CURRENT_DATE, false)
                     ON CONFLICT (goods_no) DO UPDATE SET
                         goods_name   = EXCLUDED.goods_name,
                         rating       = EXCLUDED.rating,
                         review_count = EXCLUDED.review_count,
-                        last_seen    = CURRENT_DATE
+                        last_seen    = CURRENT_DATE,
+                        -- 브랜드관이 주는 목록은 정의상 자사 상품이다.
+                        -- rank_collector 가 자사 신제품을 Top100 에서 먼저 보면
+                        -- upsert_competitor_products 로 is_competitor=true 를 박는다.
+                        -- 그쪽은 DO NOTHING 이라 기존 행을 안 건드리지만, 먼저 꽂히면
+                        -- 여기서 되돌려 주지 않는 한 영영 경쟁사로 남는다.
+                        -- 실제로 자사 6종이 그 상태였다(2026-12-01 확인). 브랜드관
+                        -- 목록이 7개월간 403 이라 바로잡을 기회가 없었던 탓이다.
+                        is_competitor = false
                 """, (p["goods_no"], p["goods_name"], p["rating"], p["review_count"]))
 
     if conn is not None:
