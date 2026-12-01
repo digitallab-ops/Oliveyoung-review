@@ -462,7 +462,28 @@ footer p{margin:0 0 6px; max-width:76ch}
 (function(){
   // 아티팩트 런타임 대역. 없으면 app.js 가 claude 를 읽다가 통째로 죽는다.
   if (!window.claude) window.claude = { use: function(name){
-    if (name !== 'downloads') return Promise.resolve(null);   // AI 는 숨긴다
+    if (name === 'sample') {
+      // 대시보드 안에서는 우리 서버(/api/detail-copy)가 런타임의 sample 자리를 맡는다.
+      // 먼저 물어보고, 쓸 수 있을 때만 객체를 돌려준다 — 못 쓰는 환경(정적 호스팅,
+      // 로그아웃 상태, 키 없음)에서는 null 이 가서 AI 버튼이 지금처럼 숨는다.
+      var SAMPLE = { json: function(prompt){
+        return fetch('/api/detail-copy', {
+          method: 'POST', credentials: 'same-origin',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({prompt: prompt})
+        }).then(function(r){
+          if (r.status === 401) return Promise.reject({code: 'not_granted'});
+          if (r.status === 429) return Promise.reject({code: 'rate_limited'});
+          return r.json().then(function(j){
+            if (j && j.ok) return j.data;
+            return Promise.reject({code: (j && j.code) || 'failed'});
+          }, function(){ return Promise.reject({code: 'invalid_json'}); });
+        }, function(){ return Promise.reject({code: 'failed'}); });
+      }};
+      return fetch('/api/detail-copy', {credentials: 'same-origin'})
+        .then(function(r){ return r.ok ? SAMPLE : null; }, function(){ return null; });
+    }
+    if (name !== 'downloads') return Promise.resolve(null);
     return Promise.resolve({ save: function(o){
       try {
         var a = document.createElement('a');
