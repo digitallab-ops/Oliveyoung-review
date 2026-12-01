@@ -59,7 +59,8 @@ var PROOFS = [{k:'clinical',t:'인체적용시험'},{k:'ingredient',t:'성분 �
   {k:'beforeafter',t:'전후 비교 컷'},{k:'cert',t:'인증마크'},{k:'demo',t:'제형 시연 컷'}];
 var S;
 function fresh(){
-  return {type: TYPES['선크림'] ? '선크림' : '전체', proofs:{}, drafts:{}, notes:{}, removed:{}, order:null, open:{}};
+  return {type: TYPES['선크림'] ? '선크림' : '전체', proofs:{}, drafts:{}, notes:{}, removed:{}, order:null, open:{},
+    view:'edit', mockFull:false};
 }
 S = fresh();
 
@@ -199,6 +200,7 @@ function render(){
   $('outs').innerHTML = cur.out.length ? '<div class="outs"><div class="cap">뺀 칸 · 누르면 다시 넣어요</div><div class="chips">' +
     cur.out.map(function(s){ return '<button type="button" data-back="' + esc(s.role) + '">+ ' + esc(rname(s.role)) + '</button>'; }).join('') +
     '</div></div>' : '';
+  syncView();
 }
 
 // ── 편집 ──
@@ -403,6 +405,280 @@ $('aiAll').onclick = function(){
     h.textContent = got ? got + '개 칸에 문구를 넣었어요. 칸을 펼쳐서 고쳐 쓰세요.' : '결과를 읽지 못했어요. 다시 눌러 주세요.';
   }, function(e){ h.textContent = errText(e); b.disabled = false; });
 };
+
+
+// ── 목업 미리보기 ──
+// 구성 편집에서 만든 cur.slots 를 그대로 쓴다. 모델은 하나, 그리는 데가 둘이다.
+// 화면은 DOM 으로(편집과 이어져야 하니까), 저장은 캔버스로(라이브러리 없이 PNG 를 뽑으려고).
+var GHEX = {hook:'#e08a2c', prob:'#c0596b', claim:'#2047c8', ing:'#4f8a2e',
+  proof:'#16807a', cmp:'#7258c4', brand:'#8d8476', info:'#b0b4bc'};
+var TCLS = {'설명형':'t-desc', '수치형':'t-num', '질문형':'t-ask', '공감형':'t-ask'};
+var DFONT = '"Gothic A1","IBM Plex Sans KR",system-ui,sans-serif';
+var SFONT = '"IBM Plex Sans KR",system-ui,sans-serif';
+// 한 컷을 몇 px 로 세우나. 실제 상세페이지는 360px 폭에서 한 컷이 대략 190px 이다.
+// 기본은 구조가 한눈에 들어오게 줄이고, 체크하면 실제 비율로 편다.
+var SC_FIT = 76, SC_REAL = 190, MIN_H = 78;
+
+function mockModel(){
+  var sc = S.mockFull ? SC_REAL : SC_FIT;
+  return cur.slots.map(function(s, i){
+    var dr = (S.drafts[s.role] || []).filter(Boolean);
+    var h = Math.max(MIN_H, Math.round(s.per * sc));
+    // 8컷짜리 칸을 거대한 빈 상자 하나로 두면 '안 그려졌나' 싶게 보인다.
+    // 실제 페이지가 그렇듯 컷을 세로로 쌓는다. 단 한 장이 62px 밑으로 눌리면 쌓지 않는다.
+    return {i: i, role: s.role,
+      tag: (i+1) + '. ' + rname(s.role) + ' · ' + cuts(s.per),
+      color: GHEX[grp(s.role)] || GHEX.info,
+      h: h,
+      tiles: Math.max(1, Math.min(Math.round(s.per), Math.floor((h - 60) / 62), 8)),
+      // 같은 그림을 8번 찍으면 도장처럼 보인다. 2순위 그림이 있으면 번갈아 쓴다.
+      vis: s.vis[0][0], vis2: s.vis[1] ? s.vis[1][0] : '', tone: s.copy[0][0],
+      head: dr[0] || '', sub: dr[1] || '',
+      ev: (s.ev && s.evRate >= 50) ? (EVN[s.ev[0][0]] || s.ev[0][0]) : '',
+      flag: !!s.flag};
+  });
+}
+
+// 그림 자리 — 무엇이 들어갈 자리인지만 알아보게 한다. 내용은 비운다.
+function phHTML(v, v2, n){
+  if(n <= 1) return phTile(v);
+  var out = '';
+  for(var i = 0; i < n; i++) out += phTile(tileVis(v, v2, i));
+  return '<div class="phs">' + out + '</div>';
+}
+function tileVis(v, v2, i){ return (v2 && i % 3 === 2) ? v2 : v; }
+function phTile(v){
+  if(v === '모델컷')   return '<div class="ph ph-fig"><i class="hd"></i><i class="bd"></i></div>';
+  if(v === '제품컷')   return '<div class="ph ph-prod"><i class="cp"></i><i class="bt"></i></div>';
+  if(v === '시연컷')   return '<div class="ph ph-demo"><i class="s1"></i><i class="s2"></i></div>';
+  if(v === '그래프')   return '<div class="ph ph-chart"><i style="height:38%"></i><i style="height:62%"></i>' +
+                              '<i style="height:86%"></i><i style="height:54%"></i></div>';
+  if(v === '비교표')   return '<div class="ph ph-cmp"><div><i></i><b>BEFORE</b></div><div><i></i><b>AFTER</b></div></div>';
+  if(v === '인포그래픽') return '<div class="ph ph-info"><div><i></i><u></u></div><div><i></i><u></u></div>' +
+                              '<div><i></i><u></u></div></div>';
+  return '<div class="ph ph-text"><i style="width:94%"></i><i style="width:88%"></i><i style="width:62%"></i></div>';
+}
+
+function drawMock(){
+  var M = mockModel();
+  $('mockPage').innerHTML = M.map(function(b){
+    var head = b.head
+      ? '<div class="mkh ' + (TCLS[b.tone] || '') + '">' + esc(b.head) + '</div>'
+      : '<div class="mkh empty">문구를 쓰면 여기에 들어갑니다</div>';
+    return '<button class="mkb' + (b.flag ? ' flag' : '') + '" type="button" data-go="' + b.i +
+      '" style="height:' + b.h + 'px;--c:' + b.color + '" title="' + esc(b.tag) + '">' +
+      '<span class="mkn">' + esc(b.tag) + '</span>' +
+      (b.ev ? '<span class="mkev">' + esc(b.ev) + '</span>' : '') + head +
+      (b.sub ? '<div class="mks">' + esc(b.sub) + '</div>' : '') +
+      phHTML(b.vis, b.vis2, b.tiles) + '</button>';
+  }).join('');
+  var nd = M.filter(function(b){ return b.head; }).length;
+  $('mockInfo').textContent = '폭 360px 기준 · ' + M.length + '칸 · 이미지 약 ' + total() + '컷' +
+    ' · 문구 쓴 칸 ' + nd + '/' + M.length;
+}
+
+function syncView(){
+  var mk = S.view === 'mock';
+  $('board').hidden = mk;
+  $('mock').hidden = !mk;
+  $('vEdit').classList.toggle('on', !mk);
+  $('vMock').classList.toggle('on', mk);
+  $('vEdit').setAttribute('aria-selected', String(!mk));
+  $('vMock').setAttribute('aria-selected', String(mk));
+  if(mk) drawMock();
+}
+$('vEdit').onclick = function(){ S.view = 'edit'; syncView(); };
+$('vMock').onclick = function(){ S.view = 'mock'; syncView(); };
+$('mockFull').onchange = function(){ S.mockFull = this.checked; drawMock(); };
+$('mockPage').addEventListener('click', function(e){
+  var b = e.target.closest('[data-go]'); if(!b) return;
+  var s = cur.slots[+b.dataset.go]; if(!s) return;
+  S.view = 'edit'; S.open[s.role] = true; render();
+  var el = $('b' + b.dataset.go); if(el) el.scrollIntoView({behavior:'smooth', block:'start'});
+});
+
+// ── 목업을 PNG 로 ──
+function rrect(x, bx, by, bw, bh, r){
+  r = Math.max(0, Math.min(r, bw/2, bh/2));
+  x.beginPath();
+  x.moveTo(bx + r, by);
+  x.arcTo(bx + bw, by, bx + bw, by + bh, r);
+  x.arcTo(bx + bw, by + bh, bx, by + bh, r);
+  x.arcTo(bx, by + bh, bx, by, r);
+  x.arcTo(bx, by, bx + bw, by, r);
+  x.closePath();
+}
+function circ(x, cx, cy, r){ x.beginPath(); x.arc(cx, cy, Math.max(1, r), 0, 6.2832); x.fill(); }
+function wrapText(x, t, w){
+  var out = [], line = '';
+  for(var i = 0; i < t.length; i++){
+    var next = line + t[i];
+    if(line && x.measureText(next).width > w){ out.push(line); line = t[i]; }
+    else line = next;
+  }
+  if(line) out.push(line);
+  return out;
+}
+function toneFont(t){
+  if(t === '설명형') return {f:'500 13px ' + SFONT, c:'#474c57', lh:19};
+  if(t === '수치형') return {f:'800 21px ' + DFONT, c:'#15171c', lh:26};
+  if(t === '질문형' || t === '공감형') return {f:'700 15px ' + SFONT, c:'#474c57', lh:21};
+  return {f:'800 17px ' + DFONT, c:'#15171c', lh:23};
+}
+function mkPh(x, v, bx, by, bw, bh){
+  x.fillStyle = '#f2f4f7'; rrect(x, bx, by, bw, bh, 8); x.fill();
+  x.fillStyle = '#d8dce3';
+  var cx = bx + bw/2, cy = by + bh/2;
+  if(v === '모델컷'){
+    var r = Math.min(17, bh * 0.18);
+    circ(x, cx, by + 9 + r, r);
+    var dw = bw * 0.46, dh = Math.max(12, bh - (9 + 2*r + 5));
+    rrect(x, cx - dw/2, by + bh - dh, dw, dh, Math.min(40, dw/2)); x.fill();
+  } else if(v === '제품컷'){
+    var ph = Math.max(22, bh * 0.58), pw = ph * 0.5;
+    var cph = Math.max(7, bh * 0.11), cpw = cph * 1.3;
+    var top = by + (bh - ph - cph) / 2;
+    rrect(x, cx - cpw/2, top, cpw, cph, 3); x.fill();
+    rrect(x, cx - pw/2, top + cph, pw, ph, 5); x.fill();
+  } else if(v === '시연컷'){
+    x.save(); x.translate(cx - bw*0.08, cy); x.scale(bw*0.15, bh*0.24);
+    x.fillStyle = '#d8dce3'; circ(x, 0, 0, 1); x.restore();
+    x.fillStyle = '#e3e7ed'; circ(x, cx + bw*0.17, cy, Math.min(bh*0.15, bw*0.08));
+  } else if(v === '그래프'){
+    var hs = [0.38, 0.62, 0.86, 0.54], gw = Math.min(22, bw*0.12), gap = 9;
+    var tw = 4*gw + 3*gap, sx = cx - tw/2, base = by + bh - 12;
+    for(var i = 0; i < 4; i++){
+      var bb = Math.max(4, (bh - 24) * hs[i]);
+      rrect(x, sx + i*(gw+gap), base - bb, gw, bb, 4); x.fill();
+    }
+  } else if(v === '비교표'){
+    var cw = (bw - 12 - 9) / 2;
+    x.textAlign = 'center';
+    for(var k = 0; k < 2; k++){
+      var sx2 = bx + 6 + k*(cw + 9);
+      x.fillStyle = '#d8dce3'; rrect(x, sx2, by + 5, cw, Math.max(8, bh - 24), 6); x.fill();
+      x.fillStyle = '#9aa1ad'; x.font = '700 8.5px ' + SFONT;
+      x.fillText(k ? 'AFTER' : 'BEFORE', sx2 + cw/2, by + bh - 16);
+    }
+    x.textAlign = 'left';
+  } else if(v === '인포그래픽'){
+    var cw2 = bw / 3;
+    for(var m = 0; m < 3; m++){
+      var ccx = bx + cw2*m + cw2/2;
+      x.fillStyle = '#d8dce3'; circ(x, ccx, cy - 7, 11);
+      x.fillStyle = '#e3e7ed'; rrect(x, ccx - cw2*0.3, cy + 9, cw2*0.6, 5, 2.5); x.fill();
+    }
+  } else {
+    var ws = [0.94, 0.88, 0.62], ly = by + Math.max(6, (bh - 35) / 2);
+    for(var n = 0; n < 3; n++){ rrect(x, bx + 12, ly + n*14, (bw - 24) * ws[n], 7, 3.5); x.fill(); }
+  }
+}
+function mkBlock(x, b, px, y, W){
+  var h = b.h, L = px + 18, iw = W - 18 - 15;
+  x.fillStyle = '#fff'; x.fillRect(px, y, W, h);
+  if(b.flag){
+    // 화면의 빗금과 같은 표시. 이 PNG 만 보고 디자인에 들어가면 안 되는 칸이다.
+    x.save();
+    x.beginPath(); x.rect(px, y, W, h); x.clip();
+    x.strokeStyle = 'rgba(178,66,26,.10)'; x.lineWidth = 8;
+    for(var d = -h; d < W; d += 16){
+      x.beginPath(); x.moveTo(px + d, y + h); x.lineTo(px + d + h, y); x.stroke();
+    }
+    x.restore();
+  }
+  x.fillStyle = b.color; x.fillRect(px, y, 3, h);
+  var cy = y + 11;
+  x.font = '700 9.5px ' + SFONT; x.fillStyle = b.color;
+  x.fillText(b.tag, L, cy);
+  if(b.ev){
+    x.font = '700 9px ' + SFONT;
+    var ew = x.measureText(b.ev).width + 12;
+    x.fillStyle = '#e2f2eb'; rrect(x, px + W - 11 - ew, y + 9, ew, 14, 4); x.fill();
+    x.fillStyle = '#16807a'; x.fillText(b.ev, px + W - 11 - ew + 6, y + 12);
+  }
+  cy += 15;
+  if(b.head){
+    var st = toneFont(b.tone);
+    x.font = st.f; x.fillStyle = st.c;
+    var lines = wrapText(x, b.head, iw);
+    for(var i = 0; i < lines.length; i++){
+      if(cy + st.lh > y + h - 14) break;
+      x.fillText(lines[i], L, cy); cy += st.lh;
+    }
+    cy += 3;
+  } else {
+    x.font = '600 12.5px ' + SFONT; x.fillStyle = '#b9bec7';
+    x.fillText('문구를 쓰면 여기에 들어갑니다', L, cy); cy += 20;
+  }
+  if(b.sub){
+    x.font = '400 11.5px ' + SFONT; x.fillStyle = '#7a808c';
+    var sl = wrapText(x, b.sub, iw);
+    for(var j = 0; j < sl.length && j < 2; j++){
+      if(cy + 16 > y + h - 14) break;
+      x.fillText(sl[j], L, cy); cy += 16;
+    }
+    cy += 3;
+  }
+  var avail = (y + h - 14) - cy;
+  if(avail > 18){
+    var n = b.tiles, gap = 5, th = (avail - gap*(n-1)) / n;
+    if(th < 22){ n = 1; th = avail; }
+    for(var t = 0; t < n; t++) mkPh(x, tileVis(b.vis, b.vis2, t), L, cy + t*(th + gap), iw, th);
+  }
+  x.fillStyle = '#eceef2'; x.fillRect(px, y + h, W, 1);
+  return y + h + 1;
+}
+function mkCanvas(){
+  var M = mockModel(), f = form();
+  var W = 360, PAD = 22, HEADH = 78, FOOTH = 42, SC = 2;
+  var bodyH = M.reduce(function(a, b){ return a + b.h + 1; }, 0);
+  var H = HEADH + bodyH + FOOTH;
+  var cv = document.createElement('canvas');
+  cv.width = Math.round((W + PAD*2) * SC);
+  cv.height = Math.round(H * SC);
+  var x = cv.getContext('2d');
+  x.scale(SC, SC);
+  x.textBaseline = 'top'; x.textAlign = 'left';
+  x.fillStyle = '#eceef2'; x.fillRect(0, 0, W + PAD*2, H);
+  x.fillStyle = '#15171c'; x.font = '800 17px ' + DFONT;
+  x.fillText(f.name, PAD, 18);
+  x.fillStyle = '#7a808c'; x.font = '400 11px ' + SFONT;
+  x.fillText(cur.T.label + ' ' + cur.T.nProd + '개 기준 · ' + M.length + '칸 · 이미지 약 ' + total() + '컷', PAD, 42);
+  x.fillStyle = '#9aa1ad';
+  x.fillText('구성 목업 — 회색은 아직 안 정해진 그림 자리입니다', PAD, 58);
+  var y = HEADH;
+  M.forEach(function(b){ y = mkBlock(x, b, PAD, y, W); });
+  x.fillStyle = '#9aa1ad'; x.font = '400 10px ' + SFONT;
+  x.fillText('상세페이지 초안 생성기 · 올리브영 ' + META.nProd + '개 분석 (2026년 10월 수집)', PAD, y + 16);
+  return cv;
+}
+$('mockPng').onclick = function(){
+  var hint = $('mockHint');
+  hint.textContent = '만드는 중...';
+  // 웹폰트가 아직 안 붙었으면 캔버스에 기본 글꼴로 박힌다. 기다렸다 그린다.
+  var ready = (document.fonts && document.fonts.ready) ? document.fonts.ready : Promise.resolve();
+  ready.then(function(){
+    var cv;
+    try{ cv = mkCanvas(); }
+    catch(e){ hint.textContent = '목업을 그리지 못했어요'; return; }
+    var name = (form().name.replace(/[\\/:*?"<>|()]/g, '').trim() || '상세페이지') + '_목업.png';
+    cv.toBlob(function(bl){
+      if(!bl){ hint.textContent = '저장에 실패했어요'; return; }
+      var url = URL.createObjectURL(bl);
+      try{
+        var a = document.createElement('a');
+        a.href = url; a.download = name;
+        document.body.appendChild(a); a.click(); a.remove();
+        hint.textContent = '저장했어요';
+      }catch(e){
+        window.open(url, '_blank');
+        hint.textContent = '새 창에서 열었어요 — 거기서 저장하세요';
+      }
+      setTimeout(function(){ URL.revokeObjectURL(url); }, 20000);
+    }, 'image/png');
+  }, function(){ hint.textContent = '글꼴을 기다리다 실패했어요'; });
+};
+
 
 render();
 

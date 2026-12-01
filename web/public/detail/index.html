@@ -169,6 +169,65 @@ details.more-in[open] > summary{margin-bottom:10px}
 .outs button:hover{color:var(--accent); border-color:var(--accent)}
 body.no-ai .ai{display:none !important}
 
+
+/* 목업 미리보기 — 구성안을 '페이지 모양' 그대로 세워 본다 */
+.vtabs{display:flex; gap:2px; margin-top:16px; border-bottom:1px solid var(--line)}
+.vt{cursor:pointer; background:none; border:0; border-bottom:2px solid transparent; padding:9px 15px;
+  font-size:13.5px; font-weight:700; color:var(--muted); margin-bottom:-1px; font-family:var(--sans)}
+.vt:hover{color:var(--fg2)}
+.vt.on{color:var(--accent); border-bottom-color:var(--accent)}
+.mock{margin-top:14px}
+.mockbar{display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-bottom:10px}
+.mockbar .grow{flex:1 1 auto}
+.mockzoom{display:inline-flex; align-items:center; gap:5px; cursor:pointer; user-select:none}
+.mockscroll{background:var(--sunk); border:1px solid var(--line); border-radius:14px;
+  padding:20px 0; max-height:740px; overflow:auto; overscroll-behavior:contain}
+.mockph{width:360px; margin:0 auto; background:#fff; border-radius:16px; overflow:hidden;
+  box-shadow:0 1px 3px rgba(0,0,0,.16), 0 12px 34px rgba(0,0,0,.12)}
+.mkb{display:flex; flex-direction:column; gap:6px; width:100%; text-align:left; cursor:pointer;
+  border:0; border-top:1px solid #eceef2; background:#fff; color:#15171c;
+  padding:11px 15px 14px 18px; position:relative; overflow:hidden; font-family:var(--sans)}
+.mkb:first-child{border-top:0}
+.mkb:hover{background:#f8f9fb}
+.mkb::before{content:''; position:absolute; left:0; top:0; bottom:0; width:3px; background:var(--c)}
+.mkb.flag{background-image:repeating-linear-gradient(45deg, transparent 0 8px, rgba(178,66,26,.06) 8px 16px)}
+.mkn{font-size:9.5px; font-weight:700; letter-spacing:.01em; color:var(--c); flex:0 0 auto}
+.mkev{position:absolute; right:11px; top:10px; font-size:9px; font-weight:700; color:#16807a;
+  background:#e2f2eb; border-radius:4px; padding:1px 6px; letter-spacing:.01em}
+.mkh{font-family:var(--display); font-weight:800; font-size:17px; line-height:1.32; letter-spacing:-.02em;
+  color:#15171c; word-break:keep-all; flex:0 0 auto}
+.mkh.t-desc{font-family:var(--sans); font-weight:500; font-size:13px; line-height:1.55; color:#474c57}
+.mkh.t-num{font-size:21px; font-variant-numeric:tabular-nums}
+.mkh.t-ask{font-weight:700; font-size:15.5px; color:#474c57}
+.mkh.empty{font-family:var(--sans); font-weight:600; font-size:12.5px; color:#b9bec7}
+.mks{font-size:11.5px; line-height:1.5; color:#7a808c; word-break:keep-all; flex:0 0 auto}
+.ph{background:#f2f4f7; border-radius:8px; flex:1 1 auto; min-height:26px; overflow:hidden}
+.ph i{display:block; background:#d8dce3}
+.phs{display:flex; flex-direction:column; gap:5px; flex:1 1 auto; min-height:26px}
+.phs .ph{flex:1 1 0; min-height:22px}
+.ph-text{display:flex; flex-direction:column; justify-content:center; gap:7px; padding:12px 14px}
+.ph-text i{height:7px; border-radius:99px}
+.ph-fig{display:flex; flex-direction:column; align-items:center; justify-content:flex-end; padding-top:10px}
+.ph-fig .hd{width:17%; aspect-ratio:1; border-radius:50%; max-height:34px; margin-bottom:5px}
+.ph-fig .bd{width:46%; flex:1 1 auto; min-height:12px; border-radius:40px 40px 0 0}
+.ph-prod{display:flex; flex-direction:column; align-items:center; justify-content:center; gap:0}
+.ph-prod .cp{width:auto; height:11%; min-height:7px; aspect-ratio:1.3; border-radius:3px 3px 0 0}
+.ph-prod .bt{width:auto; height:58%; min-height:22px; aspect-ratio:.5; border-radius:5px}
+.ph-demo{display:flex; align-items:center; justify-content:center; gap:10px}
+.ph-demo .s1{width:30%; height:46%; min-height:16px; border-radius:50% 50% 46% 54%}
+.ph-demo .s2{width:16%; height:28%; min-height:10px; border-radius:50%; background:#e3e7ed}
+.ph-chart{display:flex; align-items:flex-end; justify-content:center; gap:9px; padding:12px 16px}
+.ph-chart i{width:12%; max-width:22px; border-radius:4px 4px 2px 2px}
+.ph-cmp{display:grid; grid-template-columns:1fr 1fr; gap:9px; padding:10px 12px}
+.ph-cmp > div{display:flex; flex-direction:column; gap:4px; min-width:0}
+.ph-cmp i{flex:1 1 auto; min-height:14px; border-radius:6px}
+.ph-cmp b{font-size:8.5px; font-weight:700; color:#9aa1ad; text-align:center; letter-spacing:.06em}
+.ph-info{display:grid; grid-template-columns:repeat(3,1fr); gap:10px; padding:12px 14px; align-content:center}
+.ph-info > div{display:flex; flex-direction:column; align-items:center; gap:5px}
+.ph-info i{width:22px; height:22px; border-radius:50%}
+.ph-info u{display:block; width:78%; height:5px; border-radius:99px; background:#e3e7ed}
+@media (max-width:420px){ .mockph{width:300px} }
+
 /* 알아두면 좋은 것 */
 .sec{margin-top:52px}
 .sec > .h2sub{color:var(--muted); font-size:13.5px; margin:5px 0 16px; max-width:66ch}
@@ -324,7 +383,11 @@ footer p{margin:0 0 6px; max-width:76ch}
           <span class="hint" id="actHint" aria-live="polite"></span>
         </div>
       </div>
-      <div class="board">
+      <div class="vtabs" role="tablist" aria-label="보기 방식">
+        <button class="vt on" type="button" id="vEdit" role="tab" aria-selected="true">구성 편집</button>
+        <button class="vt" type="button" id="vMock" role="tab" aria-selected="false">목업 미리보기</button>
+      </div>
+      <div class="board" id="board">
         <div class="map" aria-hidden="true">
           <div class="mapcap">페이지<br>모양</div>
           <div class="phone" id="map"></div>
@@ -334,6 +397,17 @@ footer p{margin:0 0 6px; max-width:76ch}
           <div class="list" id="list"></div>
           <div id="outs"></div>
         </div>
+      </div>
+      <div class="mock" id="mock" hidden>
+        <div class="mockbar">
+          <span class="hint grow" id="mockInfo"></span>
+          <label class="hint mockzoom"><input type="checkbox" id="mockFull"> 실제 길이 비율로</label>
+          <button class="btn" type="button" id="mockPng">이미지로 저장</button>
+          <span class="hint" id="mockHint" aria-live="polite"></span>
+        </div>
+        <div class="mockscroll"><div class="mockph" id="mockPage"></div></div>
+        <p class="hint" style="margin:10px 2px 0; line-height:1.55">칸을 누르면 그 칸의 구성 편집으로 갑니다.
+          회색 자리는 아직 안 정해진 그림이고, 문구는 왼쪽 '구성 편집'에서 쓴 우리 문구가 그대로 들어갑니다.</p>
       </div>
     </section>
   </div>
