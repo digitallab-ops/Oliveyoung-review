@@ -6,7 +6,7 @@
 ④(덤프 시작)는 위시켓이 한다 — 우리가 이관 슬랙방에 "①~③ 완료"를 남겨야 시작한다.
 
 왜 스크립트인가:
-  멈출 작업이 23개다. 손으로 끄면 반드시 빠뜨리고, 빠뜨린 하나가 덤프 도중에
+  멈출 작업이 24개다. 손으로 끄면 반드시 빠뜨리고, 빠뜨린 하나가 덤프 도중에
   DB 에 쓰면 행 수 대사가 틀어진다. 되돌릴 때 '원래 켜져 있던 게 뭐였는지'도
   기억에 맡길 수 없어서 끄기 전 상태를 파일로 남긴다.
 
@@ -48,7 +48,7 @@ $REPO = Split-Path $PSScriptRoot -Parent
 
 $STATE = "$LOG_DIR\cutover_state.json"
 
-# 2026-11-19 실측, 23개. 작업이 늘거나 줄면 여기를 고친다.
+# 2026-12-02 실측, 24개. 작업이 늘거나 줄면 여기를 고친다.
 #
 # ⚠️ 이름이 OY_ 로 시작하지 않는 것도 우리 것이다.
 #    CP_*(쿠팡 8개)·Naver_*(2개) 는 작업 이름만 다를 뿐
@@ -80,7 +80,8 @@ $TASKS = @(
 # 우리 작업이지만 DB 를 건드리지 않아 멈출 이유가 없는 것들.
 # 아래 대조에서 '목록에 없는 작업' 으로 울리지 않게 여기에 적는다.
 # OY_MigrationReminder 는 슬랙으로 일정만 알린다 — 오히려 컷오버 날 돌아야 한다.
-$NO_DB_TASKS = @("OY_MigrationReminder")
+# OY_TaskGuard 는 작업 스케줄러만 읽고 고친다. DB 를 안 건드리므로 멈출 이유가 없다.
+$NO_DB_TASKS = @("OY_MigrationReminder", "OY_TaskGuard")
 
 Write-Host "=== 컷오버 1단계: 멈추기 ===" -ForegroundColor Cyan
 Write-Host "시각: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') KST`n"

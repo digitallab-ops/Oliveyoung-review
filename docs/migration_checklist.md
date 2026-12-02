@@ -22,7 +22,7 @@
 | 12/23(수) | 위시켓 구축 계약 종료 — 이후 지원 없음 | - |
 | 12/26(토) | market dump 역할 만료 (우리가 설정) | ○ |
 
-**올리브영 수집기 23개를 멈추는 날은 12/19 하루뿐이다.**
+**올리브영 수집기 24개를 멈추는 날은 12/19 하루뿐이다.**
 11/25(sales)는 Render 앱만, 11/28(rival)은 `CmsLab_RivalMonitor`·`CMSLab_RivalScheduler`만
 멈춘다 — 둘 다 우리 DB와 무관하니 수집기는 그대로 돌려도 된다.
 단 12/19에는 market + rival 둘 다 멈춘다.
@@ -94,12 +94,12 @@ PostgreSQL 17.11 / SSL 필수(rds.force_ssl=1) / sslmode=require
 - [ ] 대시보드 AWS 이전 완료일을 market 담당에게 확인
 - [ ] 고정 공인 IP가 정해지면 위시켓에 전달하고 열렸는지 확인
 - [ ] **11/20 새 사옥 회선 개통 → 고정 IP 받기 → 위시켓에 전달 (현 IP와 둘 다 열어달라고)**
-- [ ] 새 IP가 실제로 열렸는지 확인 (rival 수집기와 market 수집기 23개 모두 해당)
+- [ ] 새 IP가 실제로 열렸는지 확인 (rival 수집기와 market 수집기 24개 모두 해당)
 - [ ] 12/9 이사 완료 후 옛 IP `125.143.163.67` 제거 요청
 - [ ] **`detail_panels` 승인, `dump_reader` SELECT 추가와 만료 12/26 설정** → 아래 "미처리" 참조
 - [ ] 앱 접속 계정(**5개 스키마 소유자 + DB CREATE**)을 받았는지
 - [ ] 12/12~13 시험 복원 결과: **복원 소요 시간이 5시간 30분 창에 들어가는지**
-- [ ] 새 `DATABASE_URL` 준비: 대시보드, 수집기 23개, MCP 서버, Slack 봇
+- [ ] 새 `DATABASE_URL` 준비: 대시보드, 수집기 24개, MCP 서버, Slack 봇
 - [ ] 사전 스냅샷: `python scripts/cutover_verify.py snapshot`
 - [ ] 리허설: `.\scripts\cutover_stop.ps1 -WhatIf`
       ⚠️ `-WhatIf` 는 **대상 목록까지만** 확인한다. 실제 정지·정지 확인·프로세스
@@ -114,7 +114,7 @@ PostgreSQL 17.11 / SSL 필수(rds.force_ssl=1) / sslmode=require
 - [ ] 슬랙에 ①~③ 완료를 남김 → **위시켓 덤프 시작**
 - [ ] rival 스케줄러도 정지됐는지 확인
 - [ ] 복원·대사 완료를 기다린다
-- [ ] 환경변수 교체: 대시보드, 수집기 23개, MCP 서버, Slack 봇 → 재시작
+- [ ] 환경변수 교체: 대시보드, 수집기 24개, MCP 서버, Slack 봇 → 재시작
 - [ ] 확인: 앱 접속, 수동 수집 1회 쓰기, 행 수(36개 테이블)·시퀀스 22개,
       날짜 값이 9시간 어긋나지 않는지 샘플 → `python scripts/cutover_verify.py compare`
 - [ ] 이상 없으면 → `.\scripts\cutover_resume.ps1` (스풀 flush + 수집기 재개), 엔드포인트 차단 해제
@@ -141,12 +141,12 @@ PostgreSQL 17.11 / SSL 필수(rds.force_ssl=1) / sslmode=require
 | 파일 | 하는 일 |
 |---|---|
 | `scripts/migration_reminder.ps1` | 날짜별 슬랙 알림. `OY_MigrationReminder` 가 09/17/20시에 호출 |
-| `scripts/cutover_stop.ps1` | 수집기 23개 정지 + **정지 확인(실제 꺼진 수를 다시 읽는다)** + 끄기 전 상태 저장 + 스풀 가동. 작업 이름이 안 맞으면 `exit 1` (알고 넘어가려면 `-Force`). 하나라도 안 꺼지면 슬랙 '완료' 를 **안 보낸다** |
+| `scripts/cutover_stop.ps1` | 수집기 24개 정지 + **정지 확인(실제 꺼진 수를 다시 읽는다)** + 끄기 전 상태 저장 + 스풀 가동. 작업 이름이 안 맞으면 `exit 1` (알고 넘어가려면 `-Force`). 하나라도 안 꺼지면 슬랙 '완료' 를 **안 보낸다** |
 | `scripts/cutover_resume.ps1` | 스풀 flush + 수집기를 **원래 상태로** 복구 (전부 켜지 않는다) |
 | `scripts/cutover_verify.py` | `connections` / `snapshot` / `compare` — 전부 읽기 전용 |
 | `collector/spool.py` (기존) | DB 없이 순위·프로모션을 파일로 받아 두고 나중에 flush |
 
-## 수집기 23개 (2026-11-19 실측)
+## 수집기 24개 (2026-12-02 실측)
 
 ⚠️ **작업 이름이 `OY_` 로 시작하는 것만이 아니다.** `CP_*`·`Naver_*` 도 같은 레포에서
 `collector.*` 를 돌리고 같은 `.env` 를 읽는다 = **같은 DB에 쓴다.** 2026-11-19에 발견.
@@ -186,7 +186,7 @@ CMSLab_Cutover_1128_tminus / _stop / _restore / _write / _restart   ← 이미 �
 
 | 위치 | 쓰는 것 | 현재 |
 |---|---|---|
-| `.env` | 수집기 23개 + MCP 서버 + Slack 봇 | `aws-0-...pooler.supabase.com:5432` |
+| `.env` | 수집기 24개 + MCP 서버 + Slack 봇 | `aws-0-...pooler.supabase.com:5432` |
 | `web/.env.local` | 로컬 웹 개발 | `aws-0-...pooler.supabase.com:5432` |
 | Vercel(→ EC2) 환경변수 | 운영 대시보드 | 별도 |
 
@@ -337,7 +337,7 @@ DB 에 스키마가 **14개** 다. 전에 5개만 보고 있었다 (스크립트
 | 행 수 | 327만 | **392만** 전체 / 327만 최대 테이블 |
 
 sales(223.8MB · 37.4초) 대비 **5.2배 → 약 3분**. 12/19 작업 창 5시간 30분은
-문제가 아니다. 창의 제약은 DB 가 아니라 **수집기 23개 정지 → 검증 → 재개** 다.
+문제가 아니다. 창의 제약은 DB 가 아니라 **수집기 24개 정지 → 검증 → 재개** 다.
 
 ### 시퀀스 — bigint 승격 필수 아님
 
@@ -364,7 +364,7 @@ sales 대사표에서 복원 직후 `tableowner` 는 `cmslab_peopleit_restore` �
 상속되지 않는다.
 
 → 12/19 절차에 **"복원 → `ALTER … OWNER TO market_monitor_app` 재적용"** 이
-한 단계로 반드시 들어가야 한다. 빠지면 수집기 23개가 전부 기동 실패한다.
+한 단계로 반드시 들어가야 한다. 빠지면 수집기 24개가 전부 기동 실패한다.
 
 > **당일 판정 기준: 대사표에 `tableowner = market_monitor_app` 이 안 찍히면
 > 수집기를 재개하지 않는다.**
