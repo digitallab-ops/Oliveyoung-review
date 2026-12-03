@@ -181,17 +181,29 @@ body.no-ai .ai{display:none !important}
 .mockbar .grow{flex:1 1 auto}
 .mockzoom{display:inline-flex; align-items:center; gap:5px; cursor:pointer; user-select:none}
 .mockscroll{background:var(--sunk); border:1px solid var(--line); border-radius:14px;
-  padding:20px 0; max-height:740px; overflow:auto; overscroll-behavior:contain}
-.mockph{width:360px; margin:0 auto; background:#fff; border-radius:16px; overflow:hidden;
-  box-shadow:0 1px 3px rgba(0,0,0,.16), 0 12px 34px rgba(0,0,0,.12)}
-.mkb{display:flex; flex-direction:column; gap:6px; width:100%; text-align:left; cursor:pointer;
-  border:0; border-top:1px solid #eceef2; background:#fff; color:#15171c;
-  padding:11px 15px 14px 18px; position:relative; overflow:hidden; font-family:var(--sans)}
+  padding:26px 0; max-height:740px; overflow:auto; overscroll-behavior:contain;
+  box-shadow:inset 0 1px 4px rgba(16,20,28,.07)}
+/* 폰처럼 보이게 — 위에 얇은 띠와 스피커 선을 둔다. 목업이라는 걸 한눈에 알린다. */
+.mockph{width:360px; margin:0 auto; background:#fff; border-radius:18px; overflow:hidden;
+  position:relative; padding-top:24px;
+  box-shadow:0 1px 2px rgba(16,20,28,.10), 0 8px 20px rgba(16,20,28,.10),
+             0 26px 52px rgba(16,20,28,.09)}
+.mockph::before{content:''; position:absolute; inset:0 0 auto 0; height:24px;
+  background:#fff; border-bottom:1px solid #f1f3f6}
+.mockph::after{content:''; position:absolute; top:9px; left:50%; transform:translateX(-50%);
+  width:52px; height:5px; border-radius:99px; background:#e1e5ea}
+.mkb{display:flex; flex-direction:column; gap:7px; width:100%; text-align:left; cursor:pointer;
+  border:0; border-top:1px solid #f0f2f5; background:#fff; color:#15171c;
+  padding:12px 16px 15px 19px; position:relative; overflow:hidden; font-family:var(--sans)}
 .mkb:first-child{border-top:0}
-.mkb:hover{background:#f8f9fb}
+.mkb:hover{background:#fafbfc}
 .mkb::before{content:''; position:absolute; left:0; top:0; bottom:0; width:3px; background:var(--c)}
-.mkb.flag{background-image:repeating-linear-gradient(45deg, transparent 0 8px, rgba(178,66,26,.06) 8px 16px)}
-.mkn{font-size:9.5px; font-weight:700; letter-spacing:.01em; color:var(--c); flex:0 0 auto}
+.mkb.flag{background-image:repeating-linear-gradient(45deg, transparent 0 8px, rgba(178,66,26,.055) 8px 16px)}
+/* 칸 이름은 중립 회색으로 두고 색은 점 하나로만 쓴다. 왼쪽 띠가 이미 색을 갖고 있어서,
+   글씨까지 칠하면 칸마다 색이 튀어 목업이 어수선해진다. */
+.mkn{display:inline-flex; align-items:center; gap:5px; font-size:9.5px; font-weight:700;
+  letter-spacing:.01em; color:#8d939d; flex:0 0 auto}
+.mkn::before{content:''; width:6px; height:6px; border-radius:2px; background:var(--c); flex:0 0 auto}
 .mkev{position:absolute; right:11px; top:10px; font-size:9px; font-weight:700; color:#16807a;
   background:#e2f2eb; border-radius:4px; padding:1px 6px; letter-spacing:.01em}
 .mkh{font-family:var(--display); font-weight:800; font-size:17px; line-height:1.32; letter-spacing:-.02em;
@@ -199,13 +211,19 @@ body.no-ai .ai{display:none !important}
 .mkh.t-desc{font-family:var(--sans); font-weight:500; font-size:13px; line-height:1.55; color:#474c57}
 .mkh.t-num{font-size:21px; font-variant-numeric:tabular-nums}
 .mkh.t-ask{font-weight:700; font-size:15.5px; color:#474c57}
-.mkh.empty{font-family:var(--sans); font-weight:600; font-size:12.5px; color:#b9bec7}
+.mkh.empty{font-family:var(--sans); font-weight:500; font-size:12px; color:#c0c5cd;
+  align-self:flex-start; border-bottom:1px dashed #e4e8ed; padding-bottom:4px}
 .mks{font-size:11.5px; line-height:1.5; color:#7a808c; word-break:keep-all; flex:0 0 auto}
-.ph{background:#f2f4f7; border-radius:8px; flex:1 1 auto; min-height:26px; overflow:hidden}
-.ph i{display:block; background:#d8dce3}
+/* 그림 자리에 무엇이 들어가는지 이름을 적는다. 회색 덩어리만 있으면
+   모양만으로는 제품컷인지 시연컷인지 알아볼 수가 없다. */
+.ph{background:#f5f7f9; border-radius:9px; flex:1 1 auto; min-height:26px; overflow:hidden;
+  position:relative}
+.ph i{display:block; background:#dde2e8}
+.phl{position:absolute; left:9px; top:7px; z-index:1; font-size:8.5px; font-weight:700;
+  letter-spacing:.03em; color:#aab0ba; pointer-events:none}
 .phs{display:flex; flex-direction:column; gap:5px; flex:1 1 auto; min-height:26px}
 .phs .ph{flex:1 1 0; min-height:22px}
-.ph-text{display:flex; flex-direction:column; justify-content:center; gap:7px; padding:12px 14px}
+.ph-text{display:flex; flex-direction:column; justify-content:center; gap:7px; padding:20px 14px 12px}
 .ph-text i{height:7px; border-radius:99px}
 .ph-fig{display:flex; flex-direction:column; align-items:center; justify-content:flex-end; padding-top:10px}
 .ph-fig .hd{width:17%; aspect-ratio:1; border-radius:50%; max-height:34px; margin-bottom:5px}
@@ -215,17 +233,17 @@ body.no-ai .ai{display:none !important}
 .ph-prod .bt{width:auto; height:58%; min-height:22px; aspect-ratio:.5; border-radius:5px}
 .ph-demo{display:flex; align-items:center; justify-content:center; gap:10px}
 .ph-demo .s1{width:30%; height:46%; min-height:16px; border-radius:50% 50% 46% 54%}
-.ph-demo .s2{width:16%; height:28%; min-height:10px; border-radius:50%; background:#e3e7ed}
-.ph-chart{display:flex; align-items:flex-end; justify-content:center; gap:9px; padding:12px 16px}
+.ph-demo .s2{width:16%; height:28%; min-height:10px; border-radius:50%; background:#e7ebf0}
+.ph-chart{display:flex; align-items:flex-end; justify-content:center; gap:9px; padding:20px 16px 12px}
 .ph-chart i{width:12%; max-width:22px; border-radius:4px 4px 2px 2px}
-.ph-cmp{display:grid; grid-template-columns:1fr 1fr; gap:9px; padding:10px 12px}
+.ph-cmp{display:grid; grid-template-columns:1fr 1fr; gap:9px; padding:20px 12px 10px}
 .ph-cmp > div{display:flex; flex-direction:column; gap:4px; min-width:0}
-.ph-cmp i{flex:1 1 auto; min-height:14px; border-radius:6px}
-.ph-cmp b{font-size:8.5px; font-weight:700; color:#9aa1ad; text-align:center; letter-spacing:.06em}
-.ph-info{display:grid; grid-template-columns:repeat(3,1fr); gap:10px; padding:12px 14px; align-content:center}
+.ph-cmp i{flex:1 1 auto; min-height:14px; border-radius:7px}
+.ph-cmp b{font-size:8.5px; font-weight:700; color:#a7adb7; text-align:center; letter-spacing:.06em}
+.ph-info{display:grid; grid-template-columns:repeat(3,1fr); gap:10px; padding:20px 14px 12px; align-content:center}
 .ph-info > div{display:flex; flex-direction:column; align-items:center; gap:5px}
 .ph-info i{width:22px; height:22px; border-radius:50%}
-.ph-info u{display:block; width:78%; height:5px; border-radius:99px; background:#e3e7ed}
+.ph-info u{display:block; width:78%; height:5px; border-radius:99px; background:#e7ebf0}
 @media (max-width:420px){ .mockph{width:300px} }
 
 /* 알아두면 좋은 것 */
@@ -537,7 +555,7 @@ footer p{margin:0 0 6px; max-width:76ch}
     // app.js 를 고치면 이 날짜도 같이 올려야 한다. 안 올리면 브라우저·CDN 이
     // 같은 URL 을 캐시에서 주고, 새 index.html 과 옛 app.js 가 섞인다.
     // (2026-12-01 목업 추가 때 실제로 빠뜨렸다.)
-    s.src = 'app.js?v=2026-12-03';
+    s.src = 'app.js?v=2026-12-03b';
     s.onload = function(){ setTimeout(postH, 60); };
     document.body.appendChild(s);
   }).catch(function(e){

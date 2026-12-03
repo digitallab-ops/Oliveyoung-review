@@ -441,22 +441,31 @@ function mockModel(){
 
 // 그림 자리 — 무엇이 들어갈 자리인지만 알아보게 한다. 내용은 비운다.
 function phHTML(v, v2, n){
-  if(n <= 1) return phTile(v);
-  var out = '';
-  for(var i = 0; i < n; i++) out += phTile(tileVis(v, v2, i));
+  // 이름표는 종류마다 '처음 나올 때 한 번' 만 붙인다. 컷마다 붙이면 같은 글자가
+  // 여덟 번 쌓이고, 바로 앞과 다를 때만 붙이면 두 종류가 번갈아 나오며 거의 매 컷에 붙는다.
+  if(n <= 1) return phTile(v, true);
+  var out = '', seen = {};
+  for(var i = 0; i < n; i++){
+    var tv = tileVis(v, v2, i);
+    out += phTile(tv, !seen[tv]);
+    seen[tv] = 1;
+  }
   return '<div class="phs">' + out + '</div>';
 }
 function tileVis(v, v2, i){ return (v2 && i % 3 === 2) ? v2 : v; }
-function phTile(v){
-  if(v === '모델컷')   return '<div class="ph ph-fig"><i class="hd"></i><i class="bd"></i></div>';
-  if(v === '제품컷')   return '<div class="ph ph-prod"><i class="cp"></i><i class="bt"></i></div>';
-  if(v === '시연컷')   return '<div class="ph ph-demo"><i class="s1"></i><i class="s2"></i></div>';
-  if(v === '그래프')   return '<div class="ph ph-chart"><i style="height:38%"></i><i style="height:62%"></i>' +
-                              '<i style="height:86%"></i><i style="height:54%"></i></div>';
-  if(v === '비교표')   return '<div class="ph ph-cmp"><div><i></i><b>BEFORE</b></div><div><i></i><b>AFTER</b></div></div>';
-  if(v === '인포그래픽') return '<div class="ph ph-info"><div><i></i><u></u></div><div><i></i><u></u></div>' +
-                              '<div><i></i><u></u></div></div>';
-  return '<div class="ph ph-text"><i style="width:94%"></i><i style="width:88%"></i><i style="width:62%"></i></div>';
+function phTile(v, label){
+  var tag = label ? '<span class="phl">' + esc(vis(v)) + '</span>' : '';
+  var body;
+  if(v === '모델컷')        body = '<div class="ph ph-fig"><i class="hd"></i><i class="bd"></i></div>';
+  else if(v === '제품컷')   body = '<div class="ph ph-prod"><i class="cp"></i><i class="bt"></i></div>';
+  else if(v === '시연컷')   body = '<div class="ph ph-demo"><i class="s1"></i><i class="s2"></i></div>';
+  else if(v === '그래프')   body = '<div class="ph ph-chart"><i style="height:38%"></i><i style="height:62%"></i>' +
+                                   '<i style="height:86%"></i><i style="height:54%"></i></div>';
+  else if(v === '비교표')   body = '<div class="ph ph-cmp"><div><i></i><b>BEFORE</b></div><div><i></i><b>AFTER</b></div></div>';
+  else if(v === '인포그래픽') body = '<div class="ph ph-info"><div><i></i><u></u></div><div><i></i><u></u></div>' +
+                                   '<div><i></i><u></u></div></div>';
+  else body = '<div class="ph ph-text"><i style="width:94%"></i><i style="width:88%"></i><i style="width:62%"></i></div>';
+  return tag ? body.replace('>', '>' + tag, 1) : body;
 }
 
 function drawMock(){
@@ -525,9 +534,15 @@ function toneFont(t){
   if(t === '질문형' || t === '공감형') return {f:'700 15px ' + SFONT, c:'#474c57', lh:21};
   return {f:'800 17px ' + DFONT, c:'#15171c', lh:23};
 }
-function mkPh(x, v, bx, by, bw, bh){
-  x.fillStyle = '#f2f4f7'; rrect(x, bx, by, bw, bh, 8); x.fill();
-  x.fillStyle = '#d8dce3';
+function mkPh(x, v, bx, by, bw, bh, label){
+  x.fillStyle = '#f5f7f9'; rrect(x, bx, by, bw, bh, 9); x.fill();
+  if(label && bh > 34){
+    x.font = '700 8.5px ' + SFONT; x.fillStyle = '#aab0ba';
+    x.fillText(vis(v), bx + 9, by + 7);
+    // 이름표가 도형·글줄 위에 겹치지 않게 그릴 자리를 밀어 둔다.
+    by += 13; bh -= 13;
+  }
+  x.fillStyle = '#dde2e8';
   var cx = bx + bw/2, cy = by + bh/2;
   if(v === '모델컷'){
     var r = Math.min(17, bh * 0.18);
@@ -543,7 +558,7 @@ function mkPh(x, v, bx, by, bw, bh){
   } else if(v === '시연컷'){
     x.save(); x.translate(cx - bw*0.08, cy); x.scale(bw*0.15, bh*0.24);
     x.fillStyle = '#d8dce3'; circ(x, 0, 0, 1); x.restore();
-    x.fillStyle = '#e3e7ed'; circ(x, cx + bw*0.17, cy, Math.min(bh*0.15, bw*0.08));
+    x.fillStyle = '#e7ebf0'; circ(x, cx + bw*0.17, cy, Math.min(bh*0.15, bw*0.08));
   } else if(v === '그래프'){
     var hs = [0.38, 0.62, 0.86, 0.54], gw = Math.min(22, bw*0.12), gap = 9;
     var tw = 4*gw + 3*gap, sx = cx - tw/2, base = by + bh - 12;
@@ -556,8 +571,8 @@ function mkPh(x, v, bx, by, bw, bh){
     x.textAlign = 'center';
     for(var k = 0; k < 2; k++){
       var sx2 = bx + 6 + k*(cw + 9);
-      x.fillStyle = '#d8dce3'; rrect(x, sx2, by + 5, cw, Math.max(8, bh - 24), 6); x.fill();
-      x.fillStyle = '#9aa1ad'; x.font = '700 8.5px ' + SFONT;
+      x.fillStyle = '#dde2e8'; rrect(x, sx2, by + 5, cw, Math.max(8, bh - 24), 7); x.fill();
+      x.fillStyle = '#a7adb7'; x.font = '700 8.5px ' + SFONT;
       x.fillText(k ? 'AFTER' : 'BEFORE', sx2 + cw/2, by + bh - 16);
     }
     x.textAlign = 'left';
@@ -565,8 +580,8 @@ function mkPh(x, v, bx, by, bw, bh){
     var cw2 = bw / 3;
     for(var m = 0; m < 3; m++){
       var ccx = bx + cw2*m + cw2/2;
-      x.fillStyle = '#d8dce3'; circ(x, ccx, cy - 7, 11);
-      x.fillStyle = '#e3e7ed'; rrect(x, ccx - cw2*0.3, cy + 9, cw2*0.6, 5, 2.5); x.fill();
+      x.fillStyle = '#dde2e8'; circ(x, ccx, cy - 7, 11);
+      x.fillStyle = '#e7ebf0'; rrect(x, ccx - cw2*0.3, cy + 9, cw2*0.6, 5, 2.5); x.fill();
     }
   } else {
     var ws = [0.94, 0.88, 0.62], ly = by + Math.max(6, (bh - 35) / 2);
@@ -588,8 +603,9 @@ function mkBlock(x, b, px, y, W){
   }
   x.fillStyle = b.color; x.fillRect(px, y, 3, h);
   var cy = y + 11;
-  x.font = '700 9.5px ' + SFONT; x.fillStyle = b.color;
-  x.fillText(b.tag, L, cy);
+  x.fillStyle = b.color; rrect(x, L, cy + 2, 6, 6, 2); x.fill();
+  x.font = '700 9.5px ' + SFONT; x.fillStyle = '#8d939d';
+  x.fillText(b.tag, L + 11, cy);
   if(b.ev){
     x.font = '700 9px ' + SFONT;
     var ew = x.measureText(b.ev).width + 12;
@@ -607,7 +623,7 @@ function mkBlock(x, b, px, y, W){
     }
     cy += 3;
   } else {
-    x.font = '600 12.5px ' + SFONT; x.fillStyle = '#b9bec7';
+    x.font = '500 12px ' + SFONT; x.fillStyle = '#c0c5cd';
     x.fillText('문구를 쓰면 여기에 들어갑니다', L, cy); cy += 20;
   }
   if(b.sub){
@@ -621,18 +637,23 @@ function mkBlock(x, b, px, y, W){
   }
   var avail = (y + h - 14) - cy;
   if(avail > 18){
-    var n = b.tiles, gap = 5, th = (avail - gap*(n-1)) / n;
+    var n = b.tiles, gap = 6, th = (avail - gap*(n-1)) / n;
     if(th < 22){ n = 1; th = avail; }
-    for(var t = 0; t < n; t++) mkPh(x, tileVis(b.vis, b.vis2, t), L, cy + t*(th + gap), iw, th);
+    var seen = {};
+    for(var t = 0; t < n; t++){
+      var tv = tileVis(b.vis, b.vis2, t);
+      mkPh(x, tv, L, cy + t*(th + gap), iw, th, !seen[tv]);
+      seen[tv] = 1;
+    }
   }
-  x.fillStyle = '#eceef2'; x.fillRect(px, y + h, W, 1);
+  x.fillStyle = '#f0f2f5'; x.fillRect(px, y + h, W, 1);
   return y + h + 1;
 }
 function mkCanvas(){
   var M = mockModel(), f = form();
   var W = 360, PAD = 22, HEADH = 78, FOOTH = 42, SC = 2;
   var bodyH = M.reduce(function(a, b){ return a + b.h + 1; }, 0);
-  var H = HEADH + bodyH + FOOTH;
+  var H = HEADH + 24 + bodyH + FOOTH;   // 24 = 폰 띠
   var cv = document.createElement('canvas');
   cv.width = Math.round((W + PAD*2) * SC);
   cv.height = Math.round(H * SC);
@@ -646,7 +667,12 @@ function mkCanvas(){
   x.fillText(cur.T.label + ' ' + cur.T.nProd + '개 기준 · ' + M.length + '칸 · 이미지 약 ' + total() + '컷', PAD, 42);
   x.fillStyle = '#9aa1ad';
   x.fillText('구성 목업 — 회색은 아직 안 정해진 그림 자리입니다', PAD, 58);
-  var y = HEADH;
+  // 화면의 폰 띠와 같은 것. PNG 만 봐도 '폰 한 화면' 이라는 걸 알게 한다.
+  var BAR = 24;
+  x.fillStyle = '#fff'; x.fillRect(PAD, HEADH, W, BAR);
+  x.fillStyle = '#f1f3f6'; x.fillRect(PAD, HEADH + BAR - 1, W, 1);
+  x.fillStyle = '#e1e5ea'; rrect(x, PAD + W/2 - 26, HEADH + 9, 52, 5, 2.5); x.fill();
+  var y = HEADH + BAR;
   M.forEach(function(b){ y = mkBlock(x, b, PAD, y, W); });
   x.fillStyle = '#9aa1ad'; x.font = '400 10px ' + SFONT;
   x.fillText('상세페이지 초안 생성기 · 올리브영 ' + META.nProd + '개 분석 (2026년 10월 수집)', PAD, y + 16);
