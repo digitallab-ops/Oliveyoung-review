@@ -14,10 +14,30 @@ function dbErr(fn: string, e: unknown): void {
 }
 
 
+// max 를 10 에서 내린다. 서버리스에서는 이 모듈이 람다 인스턴스마다 따로 로드되고,
+// 인스턴스마다 자기 풀을 연다. Supabase 풀러(Supavisor)는 session 모드이고
+// 클라이언트 상한이 15다. 따뜻한 람다 둘이면 20 > 15 라서 넘치는 연결이 거절된다.
+//
+//   FATAL: (EMAXCONNSESSION) max clients reached in session mode
+//          - max clients are limited to pool_size: 15
+//
+// 거절은 쿼리 예외로 올라오고 page.tsx 의 safe() 가 빈 배열로 떨어뜨린다. 그래서
+// 화면에서는 '데이터가 없음' 으로 보이고, 그 렌더가 그대로 캐시에 박힌다.
+// 2026-12-04 실측: 연결 22개 중 20개가 idle, Supavisor 가 15슬롯을 모두 점유.
+// 그 시각 대시보드의 '오늘 순위' 와 '경쟁사 분석' 이 빈 상태였는데, 같은 쿼리를
+// 따로 돌리면 각각 69행·13KB 가 멀쩡히 나왔다.
+//
+// 수집기(파이썬)도 같은 15슬롯을 나눠 쓴다. 작업 24개 + MCP + 슬랙 봇이 있다.
+// 근본 해법은 웹을 transaction 모드 풀러(6543)로 옮기는 것이다 — 서버리스용이고
+// 클라이언트 상한이 훨씬 크다. 다만 수집기는 세션마다 SET TIME ZONE 을 걸어서
+// (db/schema.py::_set_kst) session 모드가 필요하니 함께 옮길 수 없다.
 export const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
-  max: 10,
+  max: 4,
   idleTimeoutMillis: 10000,
+  // 없으면 슬롯이 빌 때까지 무기한 기다린다. 렌더가 통째로 멈추느니
+  // 빨리 실패하고 safe() 가 슬랙으로 알리는 편이 낫다.
+  connectionTimeoutMillis: 8000,
   options: '-c search_path=oliveyoung',
 })
 
