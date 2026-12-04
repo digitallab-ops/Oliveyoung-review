@@ -59,7 +59,10 @@ def summarize_product(goods_name: str, reviews: list[dict]) -> dict:
     return json.loads(text.strip())
 
 
-def run(mode: str = "ours"):
+STALE_DAYS = 30   # 이보다 오래된 요약만 다시 만든다
+
+
+def run(mode: str = "ours", force: bool = False, limit: int = 0, stale_days: int = STALE_DAYS):
     """
     mode: 'ours' (자사만), 'competitors' (경쟁사만), 'all' (전체)
     """
@@ -79,6 +82,8 @@ def run(mode: str = "ours"):
             products = get_all_products(conn=conn)
 
         print(f"상품 {len(products)}개\n")
+        done = 0                 # 이번 run 에서 실제로 만든 수
+        skipped_by_limit = 0     # 한도에 걸려 미룬 수
 
         for i, product in enumerate(products):
             goods_no = product['goods_no']
@@ -96,11 +101,29 @@ def run(mode: str = "ours"):
                 print(f"  ({i+1}/{len(products)}) {goods_name[:30]} -리뷰 부족 ({len(reviews)}개) 스킵")
                 continue
 
-            with conn.cursor() as cur:
-                cur.execute("SELECT 1 FROM product_summaries WHERE goods_no = %s", (goods_no,))
-                if cur.fetchone():
-                    print(f"  ({i+1}/{len(products)}) {goods_name[:30]} -이미 완료, 스킵")
+            # 요약이 '있기만 하면' 영원히 건너뛰고 있었다. 그래서 리뷰가 아무리
+            # 쌓여도 요약은 처음 만든 그대로였다 — 2026-12-04 기준 product_summaries
+            # 418건이 전부 2026-07-06 에 멈춰 있었고, 경쟁사 탭이 5개월 묵은 내용을
+            # 보여주고 있었다. 돌려도 전부 스킵이라 스케줄을 걸어도 소용없었다.
+            # 오래된 것만 다시 만든다.
+            if not force:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT generated_at < NOW() - make_interval(days => %s) AS stale "
+                        "FROM product_summaries WHERE goods_no = %s",
+                        (stale_days, goods_no)
+                    )
+                    row = cur.fetchone()
+                if row and not row['stale']:
+                    print(f"  ({i+1}/{len(products)}) {goods_name[:30]} -{stale_days}일 안에 만듦, 스킵")
                     continue
+
+            # 한 번에 부르는 모델 호출 수를 묶는다. 경쟁사만 372개라
+            # 제한이 없으면 한 run 이 몇 백 번을 부른다.
+            if limit and done >= limit:
+                print(f"  ({i+1}/{len(products)}) {goods_name[:30]} -이번 run 한도({limit}) 도달, 다음 run 에서")
+                skipped_by_limit += 1
+                continue
 
             print(f"  ({i+1}/{len(products)}) {goods_name[:30]} -{len(reviews)}개 리뷰 요약 중...")
             try:
@@ -114,6 +137,7 @@ def run(mode: str = "ours"):
                                generated_at = NOW()""",
                         (goods_no, json.dumps(summary, ensure_ascii=False))
                     )
+                done += 1
                 print(f"    장점: {summary['pros'][0] if summary['pros'] else '-'}")
                 print(f"    단점: {summary['cons'][0] if summary['cons'] else '-'}")
             except Exception as e:
@@ -131,6 +155,7 @@ def run(mode: str = "ours"):
                                        generated_at = NOW()""",
                                 (goods_no, json.dumps(summary, ensure_ascii=False))
                             )
+                        done += 1
                         print(f"    재시도 성공")
                     except Exception as e2:
                         print(f"    재시도 실패: {e2}")
@@ -140,6 +165,9 @@ def run(mode: str = "ours"):
             time.sleep(30)
 
         print("\n=== 완료 ===")
+        note = f" / 한도에 걸려 미룬 것 {skipped_by_limit}개" if skipped_by_limit else ""
+        print(f"\n=== 완료 — {label} 요약 {done}개 생성{note} ===")
+        return 0
     finally:
         conn.close()
 
@@ -148,5 +176,9 @@ if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser()
     parser.add_argument("--mode", choices=["ours", "competitors", "all"], default="ours")
+    parser.add_argument("--force", action="store_true", help="최근에 만든 것도 다시 만든다")
+    parser.add_argument("--limit", type=int, default=0, help="이번 run 에서 만들 최대 개수 (0=제한 없음)")
+    parser.add_argument("--stale-days", type=int, default=STALE_DAYS, help="며칠 지난 요약을 다시 만들지")
     args = parser.parse_args()
-    run(mode=args.mode)
+    sys.exit(run(mode=args.mode, force=args.force, limit=args.limit,
+                 stale_days=args.stale_days) or 0)

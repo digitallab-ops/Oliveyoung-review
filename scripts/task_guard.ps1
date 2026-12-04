@@ -49,6 +49,13 @@ $PATH_RE = "(?i)[A-Za-z]:\\[^""'<>|\r\n]*?$([regex]::Escape($REPO_LEAF))"
 $OK_CODES     = @(0, 267009, 267011, 267014)
 $NOISY_CODES  = @(4294770688)
 
+# 비0 이 '고장' 이 아니라 '점검 결과를 알렸다' 는 뜻인 작업들.
+#   OY_Sentinel  — 점검이 하나라도 걸리면 1 로 끝난다. 그 자체로 이미 슬랙에 보낸다.
+#   OY_TaskGuard — 이 스크립트다. 실패를 찾으면 1 로 끝나므로 다음 run 이 자기를
+#                  실패로 읽는다. 자기 꼬리를 무는 보고는 아무도 안 보게 만든다.
+# 둘 다 '참고' 로만 적고 알림에는 넣지 않는다.
+$SELF_REPORTING = @('OY_Sentinel', 'OY_TaskGuard')
+
 function Write-Line([string]$t, [string]$color = 'Gray') {
     if (-not $Quiet) { Write-Host $t -ForegroundColor $color }
 }
@@ -130,7 +137,8 @@ foreach ($t in $tasks) {
     if ($OK_CODES -contains $code) { continue }
     $when = if ($i.LastRunTime) { $i.LastRunTime.ToString('MM-dd HH:mm') } else { '-' }
     $line = "{0,-24} {1}  결과={2}" -f $t.TaskName, $when, $code
-    if ($NOISY_CODES -contains $code) { $noisy += $line } else { $failed += $line }
+    if ($NOISY_CODES -contains $code -or $SELF_REPORTING -contains $t.TaskName) { $noisy += $line }
+    else { $failed += $line }
 }
 
 Write-Line ""

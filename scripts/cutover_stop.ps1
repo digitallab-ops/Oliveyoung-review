@@ -74,7 +74,9 @@ $TASKS = @(
   # ── 네이버 2개 — collector.naver_collector
   "Naver_Collector_AM", "Naver_Collector_PM",
   # ── 전성분 1개 — collector.ingredient_collector
-  "OY_IngredientCollector"
+  "OY_IngredientCollector",
+  # ── 경쟁사 1개 — competitor_pipeline + summarizer(--mode competitors)
+  "OY_CompetitorRefresh"
 )
 
 # 우리 작업이지만 DB 를 건드리지 않아 멈출 이유가 없는 것들.
