@@ -9,7 +9,8 @@ Start-Transcript -Path $transcript -Append -Force | Out-Null
 try {
     . "$REPO\scripts\_common.ps1"
     # 전체 스윕 — 각 수집기에 붙은 단계별 점검이 놓치는 항목(자사 완전성, AI 생성물)까지 확인
-    Invoke-Collector -module "collector.sentinel" -label "Sentinel" -timeoutMin 5
+    # 파수꾼은 DB 만 읽는다. 사이트를 안 건드리므로 자물쇠에서 뺀다.
+    Invoke-Collector -module "collector.sentinel" -label "Sentinel" -timeoutMin 5 -site ""
 } catch {
     Write-Host "FATAL: $_"
     $global:OY_FAILED = [int]$global:OY_FAILED + 1

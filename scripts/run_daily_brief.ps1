@@ -11,7 +11,8 @@ try {
     # 종료 코드도 없어서 실패하면 아무 흔적이 남지 않았다(logs\ 에 기록 자체가 없었다).
     # 파이썬 쪽이 load_dotenv() 를 하므로 수동 파싱은 필요 없다.
     . "$REPO\scripts\_common.ps1"
-    Invoke-Collector -module "collector.daily_brief_generator" -label "DailyBrief" -timeoutMin 4
+    # 브리핑은 DB 와 모델만 쓴다. 사이트를 안 건드리므로 자물쇠에서 뺀다.
+    Invoke-Collector -module "collector.daily_brief_generator" -label "DailyBrief" -timeoutMin 4 -site ""
 } catch {
     Write-Host "FATAL: $_"
     $global:OY_FAILED = [int]$global:OY_FAILED + 1

@@ -8,7 +8,10 @@ $transcript = "$LOG_DIR\run_rank_collector_$(Get-Date -Format 'yyyyMMdd_HHmmss')
 Start-Transcript -Path $transcript -Append -Force | Out-Null
 try {
     . "$REPO\scripts\_common.ps1"
-    Invoke-Collector -module "collector.rank_collector" -label "RankCollector" -sentinelStage "rank"
+    # 매시 도는 짧은 수집기라 사이트 자물쇠에서 뺀다(-site "").
+    # 90분짜리 가격 수집기가 자물쇠를 쥐고 있으면 그 사이 시간대 스냅샷을 통째로
+    # 잃는다. 순위는 카테고리당 Top100 한 번이라 다른 수집기보다 가볍다.
+    Invoke-Collector -module "collector.rank_collector" -label "RankCollector" -sentinelStage "rank" -site ""
 } catch {
     Write-Host "FATAL: $_"
     $global:OY_FAILED = [int]$global:OY_FAILED + 1

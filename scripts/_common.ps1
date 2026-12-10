@@ -81,8 +81,55 @@ function Invoke-Sentinel([string]$stage, [string]$logFile) {
     }
 }
 
-function Invoke-Collector([string]$module, [string]$label, [int]$timeoutMin = 20, [string]$extraArgs = "", [string]$sentinelStage = "") {
+# 같은 사이트를 두 수집기가 동시에 때리면 429·403 을 부른다. 한 번에 하나만 돌게 묶는다.
+#
+# 왜 필요한가: 2026-12-10, 사옥 이사로 꺼져 있던 기계가 13:33 에 켜지자 밀린 작업
+# 20여 개가 한꺼번에 떴다. 절반이 0x800710E0(동시 실행 거절)로 튕겼고, 쿠팡 순위는
+# 연달아 두 번 돌다 전 카테고리 수집 실패(exit 7, 봇 차단)로 끝났다.
+# 스케줄을 아무리 벌려 놔도 '밀린 작업 한꺼번에 실행'앞에서는 소용이 없다.
+# 그래서 시각이 아니라 자물쇠로 막는다.
+#
+# 프로세스가 죽어도 .NET 이 뮤텍스를 풀어 준다(AbandonedMutexException). 그 경우도
+# 소유권은 넘어오므로 그대로 진행한다 — 앞 수집기가 죽은 것이지 우리 잘못이 아니다.
+function Enter-SiteLock([string]$site, [int]$waitMin) {
+    $m = New-Object System.Threading.Mutex($false, "Global\OY_site_$site")
+    try {
+        if ($m.WaitOne([TimeSpan]::FromMinutes($waitMin))) { return $m }
+    } catch [System.Threading.AbandonedMutexException] {
+        Write-Host "[LOCK] $site — 앞 수집기가 비정상 종료했다. 자물쇠를 넘겨받는다."
+        return $m
+    }
+    $m.Dispose()
+    return $null
+}
+
+function Invoke-Collector([string]$module, [string]$label, [int]$timeoutMin = 20, [string]$extraArgs = "", [string]$sentinelStage = "", [string]$site = "oliveyoung", [int]$lockWaitMin = 0) {
     if (-not (Test-Path $LOG_DIR)) { New-Item -ItemType Directory -Path $LOG_DIR | Out-Null }
+
+    # 기다릴 시간을 안 주면 자기 제한시간만큼 기다린다. 그보다 더 기다려 봐야
+    # 어차피 자기 차례에 시간이 모자란다.
+    if ($lockWaitMin -le 0) { $lockWaitMin = $timeoutMin }
+    $lock = $null
+    if ($site) {
+        $lock = Enter-SiteLock $site $lockWaitMin
+        if (-not $lock) {
+            $skipMsg = "[SKIP] $label — '$site' 를 다른 수집기가 ${lockWaitMin}분 넘게 쓰고 있다. 이번 차례는 건너뛴다."
+            Write-Host $skipMsg
+            $dateStr = Get-Date -Format "yyyyMMdd"
+            $f = "$LOG_DIR\$($module.Replace('.','_'))_${dateStr}.log"
+            "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] $skipMsg" | Out-File -Append -Encoding UTF8 $f
+            # 실패가 아니다. 다음 차례에 정상으로 돈다. OY_FAILED 를 올리지 않는다.
+            return
+        }
+    }
+    try {
+        Invoke-CollectorInner $module $label $timeoutMin $extraArgs $sentinelStage
+    } finally {
+        if ($lock) { $lock.ReleaseMutex(); $lock.Dispose() }
+    }
+}
+
+function Invoke-CollectorInner([string]$module, [string]$label, [int]$timeoutMin = 20, [string]$extraArgs = "", [string]$sentinelStage = "") {
 
     $dateStr = Get-Date -Format "yyyyMMdd"
     $logFile = "$LOG_DIR\$($module.Replace('.','_'))_${dateStr}.log"
