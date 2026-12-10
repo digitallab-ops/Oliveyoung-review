@@ -103,29 +103,67 @@ function Enter-SiteLock([string]$site, [int]$waitMin) {
     return $null
 }
 
+# 사이트 자물쇠에서 뺀 수집기(-site "")는 '자기 자신'끼리도 안 막혔다.
+# 2026-12-11 07:10 에 OY_RankCollector 와 OY_Review_Retry 안의 순위 수집이 1초 차로
+# 같이 떠서, 같은 07시 스냅샷을 두 번 저장하고 한쪽은 403 까지 맞았다.
+# 사이트 자물쇠로 되돌리면 90분짜리 가격 수집기에 막혀 시간대를 통째로 잃는
+# 원래 문제가 돌아온다. 그래서 모듈 단위로 따로 건다.
+#
+# 같은 모듈이 이미 돌고 있다면 기다려도 어차피 같은 일을 한다. 잠깐만 기다리고
+# 건너뛴다 — 그 시각 수집은 먼저 뜬 쪽이 이미 하고 있으므로 잃는 게 없다.
+# 자물쇠 순서는 항상 모듈 -> 사이트 다. 반대로 잡는 곳이 없어야 교착이 없다.
+function Enter-ModuleLock([string]$module, [int]$waitSec) {
+    $m = New-Object System.Threading.Mutex($false, "Global\OY_mod_$($module.Replace('.','_'))")
+    try {
+        if ($m.WaitOne([TimeSpan]::FromSeconds($waitSec))) { return $m }
+    } catch [System.Threading.AbandonedMutexException] {
+        Write-Host "[LOCK] $module — 앞 실행이 비정상 종료했다. 자물쇠를 넘겨받는다."
+        return $m
+    }
+    $m.Dispose()
+    return $null
+}
+
 function Invoke-Collector([string]$module, [string]$label, [int]$timeoutMin = 20, [string]$extraArgs = "", [string]$sentinelStage = "", [string]$site = "oliveyoung", [int]$lockWaitMin = 0) {
     if (-not (Test-Path $LOG_DIR)) { New-Item -ItemType Directory -Path $LOG_DIR | Out-Null }
 
     # 기다릴 시간을 안 주면 자기 제한시간만큼 기다린다. 그보다 더 기다려 봐야
     # 어차피 자기 차례에 시간이 모자란다.
     if ($lockWaitMin -le 0) { $lockWaitMin = $timeoutMin }
-    $lock = $null
-    if ($site) {
-        $lock = Enter-SiteLock $site $lockWaitMin
-        if (-not $lock) {
-            $skipMsg = "[SKIP] $label — '$site' 를 다른 수집기가 ${lockWaitMin}분 넘게 쓰고 있다. 이번 차례는 건너뛴다."
-            Write-Host $skipMsg
-            $dateStr = Get-Date -Format "yyyyMMdd"
-            $f = "$LOG_DIR\$($module.Replace('.','_'))_${dateStr}.log"
-            "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] $skipMsg" | Out-File -Append -Encoding UTF8 $f
-            # 실패가 아니다. 다음 차례에 정상으로 돈다. OY_FAILED 를 올리지 않는다.
-            return
-        }
+
+    # 같은 모듈이 이미 돌고 있으면 비킨다. -site "" 로 사이트 자물쇠에서 뺀
+    # 수집기도 이건 지난다.
+    $modLock = Enter-ModuleLock $module 30
+    if (-not $modLock) {
+        $skipMsg = "[SKIP] $label — 같은 수집기가 이미 돌고 있다. 이번 차례는 건너뛴다."
+        Write-Host $skipMsg
+        $dateStr = Get-Date -Format "yyyyMMdd"
+        $f = "$LOG_DIR\$($module.Replace('.','_'))_${dateStr}.log"
+        "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] $skipMsg" | Out-File -Append -Encoding UTF8 $f
+        return
     }
+
+    $lock = $null
     try {
-        Invoke-CollectorInner $module $label $timeoutMin $extraArgs $sentinelStage
+        if ($site) {
+            $lock = Enter-SiteLock $site $lockWaitMin
+            if (-not $lock) {
+                $skipMsg = "[SKIP] $label — '$site' 를 다른 수집기가 ${lockWaitMin}분 넘게 쓰고 있다. 이번 차례는 건너뛴다."
+                Write-Host $skipMsg
+                $dateStr = Get-Date -Format "yyyyMMdd"
+                $f = "$LOG_DIR\$($module.Replace('.','_'))_${dateStr}.log"
+                "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] $skipMsg" | Out-File -Append -Encoding UTF8 $f
+                # 실패가 아니다. 다음 차례에 정상으로 돈다. OY_FAILED 를 올리지 않는다.
+                return
+            }
+        }
+        try {
+            Invoke-CollectorInner $module $label $timeoutMin $extraArgs $sentinelStage
+        } finally {
+            if ($lock) { $lock.ReleaseMutex(); $lock.Dispose() }
+        }
     } finally {
-        if ($lock) { $lock.ReleaseMutex(); $lock.Dispose() }
+        $modLock.ReleaseMutex(); $modLock.Dispose()
     }
 }
 
@@ -144,7 +182,11 @@ function Invoke-CollectorInner([string]$module, [string]$label, [int]$timeoutMin
     $stdout = "$LOG_DIR\_stdout_${slug}_$PID.tmp"
     $stderr = "$LOG_DIR\_stderr_${slug}_$PID.tmp"
 
-    $argList = "-m $module"
+    # 리다이렉트된 출력은 블록 버퍼링이라, 시간 초과로 taskkill 하면 버퍼에 있던
+    # 진행 상황이 통째로 날아간다. 경쟁사 수집기가 12-05 와 12-10 에 60분을 돌고
+    # 죽었는데 로그에는 START 와 TIMEOUT 두 줄뿐이라 어디서 느린지 알 수 없었다.
+    # -u 를 주면 바로바로 파일에 떨어진다.
+    $argList = "-u -m $module"
     if ($extraArgs) { $argList = "$argList $extraArgs" }
     $proc = Start-Process -FilePath $PYTHON `
         -ArgumentList $argList `
