@@ -25,8 +25,10 @@ try {
     # lockWaitMin 을 따로 준다. 안 주면 자기 제한시간(120분)만큼 자물쇠를
     # 기다리는데, 그러면 기다리다 작업 한도를 다 써 버리고 정작 수집은
     # 한 줄도 못 한다. 20분 안에 못 잡으면 다음 주에 돈다.
+    # --minutes 105 / -timeoutMin 120. 자기가 먼저 멈추게 둔다. taskkill 로
+    # 끊기면 마무리 요약이 안 남아 어디까지 했는지 모른다. 120분은 안전망이다.
     Invoke-Collector -module "collector.competitor_pipeline" -label "CompetitorPipeline" `
-        -timeoutMin 120 -lockWaitMin 20
+        -timeoutMin 120 -lockWaitMin 20 -extraArgs "--minutes 105"
 
     # --limit 은 한 run 의 모델 호출 수를 묶는다. 경쟁사만 372개라 제한이 없으면
     # 한 번에 몇 백 번을 부른다. 40개씩이면 밀린 372개가 10주 안에 다 돌고,

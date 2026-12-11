@@ -7,6 +7,7 @@ import urllib.error
 import time
 import random
 from datetime import datetime
+from itertools import zip_longest
 from dotenv import load_dotenv
 
 # 흉내낼 브라우저 지문. 낡으면 차단당한다 — Cloudflare 가 지문 DB 를 갱신하기
@@ -270,13 +271,20 @@ def fetch_new_review_ids(goods_no: str, existing_ids: set, size: int = 50) -> li
     - 각 정렬당 최대 500개, 3개 합산 최대 ~1,300개 고유 리뷰
     - RATING_DESC/ASC는 서로 겹침 0, USEFUL과도 ~70% 비겹침
 
+    반환 순서는 3개 정렬을 번갈아 섞은 것이다. 예전엔 정렬별로 통째로
+    이어붙였는데, 호출하는 쪽이 앞에서 잘라 쓰면(competitor_pipeline 의
+    new_ids[:remaining]) 맨 뒤의 RATING_ASC 가 매번 통째로 잘려 나갔다.
+    낮은 평점을 보려고 일부러 그 정렬을 넣어 놓고, 가져온 걸 버리고 있었다.
+    실제로 500개를 꽉 채운 상품 82개에서 1~2점 리뷰가 3.9%(상품당 20개)뿐이었다.
+    번갈아 섞으면 몇 개를 자르든 세 정렬이 고르게 남는다.
+
     부수효과: 3개 정렬이 전부 429/5xx/무응답이면 _LAST_FETCH_BLOCKED 를 True 로 둔다.
     """
     global _LAST_FETCH_BLOCKED
     url = "https://m.oliveyoung.co.kr/review/api/v2/reviews/cursor"
     sort_types = ["USEFUL_SCORE_DESC", "RATING_DESC", "RATING_ASC"]
     seen_this_run = set()
-    new_ids = []
+    by_sort = {st: [] for st in sort_types}
     blocked_sorts = 0
 
     for sort_type in sort_types:
@@ -331,7 +339,7 @@ def fetch_new_review_ids(goods_no: str, existing_ids: set, size: int = 50) -> li
             for r in reviews:
                 rid = r["reviewId"]
                 if rid not in existing_ids and rid not in seen_this_run:
-                    new_ids.append(rid)
+                    by_sort[sort_type].append(rid)
                     seen_this_run.add(rid)
 
             cursor_id = data.get("nextCursorId")
@@ -347,6 +355,12 @@ def fetch_new_review_ids(goods_no: str, existing_ids: set, size: int = 50) -> li
         time.sleep(random.uniform(1.0, 1.5))
 
     _LAST_FETCH_BLOCKED = (blocked_sorts == len(sort_types))
+
+    # 정렬을 번갈아 하나씩 꺼낸다. 앞에서 n 개를 자르면 세 정렬이 n/3 씩 남는다.
+    # 다 쓰는 호출자(pipeline.run, backfill)에게는 순서만 바뀌고 집합은 같다.
+    new_ids = []
+    for tup in zip_longest(*(by_sort[st] for st in sort_types)):
+        new_ids.extend(rid for rid in tup if rid is not None)
     return new_ids
 
 

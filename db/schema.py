@@ -108,7 +108,12 @@ def init_db(conn=None):
                     ADD COLUMN IF NOT EXISTS bundle_info TEXT,
                     ADD COLUMN IF NOT EXISTS detail_fetched_at DATE,
                     ADD COLUMN IF NOT EXISTS ingredients_raw TEXT,
-                    ADD COLUMN IF NOT EXISTS ingredients_fetched_at DATE
+                    ADD COLUMN IF NOT EXISTS ingredients_fetched_at DATE,
+                    -- 경쟁사 리뷰 수집이 '이 상품은 더 볼 게 없다'고 판정한 날.
+                    -- 사이트에 리뷰가 목표치보다 적은 상품은 영원히 목표에 못 닿아
+                    -- 매 run 마다 정렬 3개를 처음부터 다시 훑는다. 그걸 막는다.
+                    -- 확정된 결과에만 찍는다(차단/오류 때는 안 찍는다).
+                    ADD COLUMN IF NOT EXISTS reviews_fetched_at DATE
             """)
             cur.execute("""
                 CREATE TABLE IF NOT EXISTS reviews (
