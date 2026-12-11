@@ -18,13 +18,23 @@ try {
     # 순서가 중요하다. 리뷰를 먼저 모으고, 그 리뷰로 요약을 만든다.
     # 작업 두 개로 나누면 순서를 보장할 수 없어 한 스크립트에 둔다.
     # 월요일 08:00 의 OY_CompetitorAnalysis 가 이 결과를 읽는다.
-    Invoke-Collector -module "collector.competitor_pipeline" -label "CompetitorPipeline" -timeoutMin 60
+    # 60분으로는 못 끝낸다. 2026-12-05 와 12-10 두 번 다 꽉 채우고 잘렸다.
+    # 경쟁사 상품이 2,348개인데 모듈에 중단점이 없어 매번 목록 처음부터 훑고,
+    # 상품 사이 sleep(2.0~3.5초)만 합쳐도 한 시간을 넘긴다. 120분으로 올린다.
+    #
+    # lockWaitMin 을 따로 준다. 안 주면 자기 제한시간(120분)만큼 자물쇠를
+    # 기다리는데, 그러면 기다리다 작업 한도를 다 써 버리고 정작 수집은
+    # 한 줄도 못 한다. 20분 안에 못 잡으면 다음 주에 돈다.
+    Invoke-Collector -module "collector.competitor_pipeline" -label "CompetitorPipeline" `
+        -timeoutMin 120 -lockWaitMin 20
 
     # --limit 은 한 run 의 모델 호출 수를 묶는다. 경쟁사만 372개라 제한이 없으면
     # 한 번에 몇 백 번을 부른다. 40개씩이면 밀린 372개가 10주 안에 다 돌고,
     # 그 뒤로는 30일 지난 것만 조금씩 다시 만든다(summarizer 의 STALE_DAYS).
+    # -site "" — 요약은 OpenAI 와 DB 만 쓴다. 올리브영을 안 건드리는데 자물쇠를
+    # 40분이나 쥐고 있으면 뒤에 오는 수집기만 굶는다.
     Invoke-Collector -module "collector.summarizer" -label "CompetitorSummarizer" `
-        -timeoutMin 40 -extraArgs "--mode competitors --limit 40"
+        -timeoutMin 40 -extraArgs "--mode competitors --limit 40" -site ""
 } catch {
     Write-Host "FATAL: $_"
     $global:OY_FAILED = [int]$global:OY_FAILED + 1
