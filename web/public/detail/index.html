@@ -345,6 +345,7 @@ footer p{margin:0 0 6px; max-width:76ch}
     <aside class="panel" aria-label="제품 정보">
       <div class="step">
         <div class="sl"><span>1</span>어떤 제품인가요?</div>
+        <p class="sh2">옆의 숫자는 그 유형으로 분석한 상세페이지 수예요. 고르면 그 유형 기준으로 구성이 바뀌어요.</p>
         <div class="chips" id="typeChips" role="radiogroup" aria-label="제품 유형"></div>
       </div>
       <div class="step">
@@ -555,7 +556,7 @@ footer p{margin:0 0 6px; max-width:76ch}
     // app.js 를 고치면 이 날짜도 같이 올려야 한다. 안 올리면 브라우저·CDN 이
     // 같은 URL 을 캐시에서 주고, 새 index.html 과 옛 app.js 가 섞인다.
     // (2026-12-01 목업 추가 때 실제로 빠뜨렸다.)
-    s.src = 'app.js?v=2026-12-03b';
+    s.src = 'app.js?v=2026-12-11';
     s.onload = function(){ setTimeout(postH, 60); };
     document.body.appendChild(s);
   }).catch(function(e){
