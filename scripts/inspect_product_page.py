@@ -3,12 +3,12 @@
 """
 import sys, re, os, time
 sys.path.append(os.path.dirname(os.path.dirname(__file__)))
-from collector.rank_collector import HEADERS, _IMPERSONATE, warm_session, _session_cookies, fetch_ranking
+from collector.rank_collector import warm_session_retry, fetch_ranking
 from curl_cffi import requests as cf_requests
 from bs4 import BeautifulSoup
 
 print("세션 워밍업...")
-warm_session()
+warm_session_retry()
 
 print("\n선케어 카테고리 Top 5 + 가격 파싱...")
 try:

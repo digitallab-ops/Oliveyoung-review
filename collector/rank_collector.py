@@ -9,10 +9,34 @@ from datetime import date, datetime, timezone, timedelta
 
 try:
     from curl_cffi import requests as cf_requests
-    _IMPERSONATE = "chrome131"
+    _HAS_CF = True
 except ImportError:
     import requests as cf_requests
-    _IMPERSONATE = None
+    _HAS_CF = False
+
+# 흉내낼 브라우저 지문. 하나로 고정하면 그게 막히는 날 통째로 멈춘다.
+# pipeline.py 가 2026-10-22 에 실측해 둔 목록과 같다:
+#   chrome120 403 · chrome124 403 · chrome131 403
+#   chrome133a 200 · chrome136 200 · safari18_0 200 · firefox135 200
+# 리뷰 쪽은 그때 고쳤는데 랭킹만 chrome131 에 남아 있었다. 2026-12-25 부터
+# 403 이 하루 15건에서 50건으로 뛰더니 12-29 오전에는 12번 중 3번이 0개 저장,
+# 저장량이 평소의 27% 였다.
+_IMPERSONATE_CHAIN = ["chrome136", "chrome133a", "firefox135", "safari18_0"]
+_imp_idx = 0
+
+
+def _impersonate():
+    """지금 쓸 지문. curl_cffi 가 없으면 None — 평범한 requests 로 간다."""
+    if not _HAS_CF:
+        return None
+    return _IMPERSONATE_CHAIN[_imp_idx % len(_IMPERSONATE_CHAIN)]
+
+
+def rotate_impersonate():
+    """막혔을 때 다음 지문으로 바꾼다."""
+    global _imp_idx
+    _imp_idx += 1
+    return _impersonate()
 
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
@@ -38,6 +62,32 @@ HEADERS = {
     'sec-fetch-user': '?1',
     'upgrade-insecure-requests': '1',
 }
+
+# curl_cffi 는 impersonate 지문에 맞는 User-Agent·sec-ch-ua 를 알아서 붙인다.
+# 위 HEADERS 를 그대로 넘기면 그걸 덮어써서, TLS 지문은 chrome136 인데 헤더는
+# "나 chrome131 이야" 라고 말하는 꼴이 된다. 그건 평범한 요청보다 더 수상하다.
+# 그래서 지문을 쓸 때는 지문과 무관한 것만 넘기고 나머지는 curl_cffi 에 맡긴다.
+# HEADERS 는 curl_cffi 가 없는 환경용으로 남겨 둔다 — 그땐 우리가 User-Agent 를
+# 안 주면 python-requests 라고 광고하게 된다.
+_SITE_HEADERS = {
+    'Accept-Language': 'ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7',
+}
+
+BEST_URL = 'https://www.oliveyoung.co.kr/store/main/getBestList.do'
+
+
+def _headers(referer: str) -> dict:
+    h = dict(_SITE_HEADERS) if _HAS_CF else dict(HEADERS)
+    h['Referer'] = referer
+    return h
+
+
+def _get(url: str, referer: str, **kwargs):
+    imp = _impersonate()
+    if imp:
+        return cf_requests.get(url, impersonate=imp, headers=_headers(referer), **kwargs)
+    return cf_requests.get(url, headers=_headers(referer), **kwargs)
+
 
 CATEGORIES = [
     ('전체',         '900000100100001', None),
@@ -165,75 +215,103 @@ def _save_ranking(conn, cur, rank_date, rank_hour, cat_name: str, ranking: list[
     return len(ranking)
 
 
-def warm_session():
-    """올리브영 메인 → 베스트 페이지 순으로 방문해 세션 쿠키 확보"""
+def warm_session() -> bool:
+    """올리브영 메인 → 베스트 페이지 순으로 방문해 세션 쿠키 확보.
+
+    False 를 돌려주면 '막혔다'는 뜻이다. 예전엔 status_code 를 보지 않아서
+    403 을 받아도 '세션 워밍업 완료 (쿠키 0개)' 라고 찍고 넘어갔다. 쿠키가
+    0개면 그 뒤 카테고리 8개가 전부 403 인데, 로그만 보면 워밍업은 성공한
+    것처럼 보였다 — 2026-12-29 오전에 19번 중 13번이 그 상태였고 차단이
+    로그 어디에도 안 남았다.
+    """
     global _session_cookies
+    _session_cookies = {}
+    imp = _impersonate() or '없음'
     try:
-        main_headers = {**HEADERS, 'Referer': 'https://www.google.com/'}
-        kwargs = dict(headers=main_headers, timeout=15)
-        if _IMPERSONATE:
-            r = cf_requests.get('https://www.oliveyoung.co.kr/',
-                                impersonate=_IMPERSONATE, **kwargs)
-        else:
-            r = cf_requests.get('https://www.oliveyoung.co.kr/', **kwargs)
-        if hasattr(r, 'cookies'):
-            _session_cookies = dict(r.cookies)
+        r = _get('https://www.oliveyoung.co.kr/', 'https://www.google.com/', timeout=15)
+        if r.status_code != 200:
+            print(f"  세션 워밍업 차단 — 메인 HTTP {r.status_code} (지문 {imp})")
+            return False
+        _session_cookies = dict(getattr(r, 'cookies', None) or {})
         time.sleep(random.uniform(4, 8))
 
         # 베스트 목록 페이지도 한 번 방문
-        best_headers = {**HEADERS, 'Referer': 'https://www.oliveyoung.co.kr/'}
-        kwargs2 = dict(headers=best_headers, cookies=_session_cookies or None, timeout=15)
-        if _IMPERSONATE:
-            r2 = cf_requests.get('https://www.oliveyoung.co.kr/store/main/getBestList.do',
-                                 impersonate=_IMPERSONATE, **kwargs2)
-        else:
-            r2 = cf_requests.get('https://www.oliveyoung.co.kr/store/main/getBestList.do', **kwargs2)
-        if hasattr(r2, 'cookies'):
-            _session_cookies.update(dict(r2.cookies))
+        r2 = _get(BEST_URL, 'https://www.oliveyoung.co.kr/',
+                  cookies=_session_cookies or None, timeout=15)
+        if r2.status_code != 200:
+            print(f"  세션 워밍업 차단 — 베스트 HTTP {r2.status_code} (지문 {imp})")
+            return False
+        _session_cookies.update(dict(getattr(r2, 'cookies', None) or {}))
 
-        print(f"  세션 워밍업 완료 (쿠키 {len(_session_cookies)}개)")
+        if not _session_cookies:
+            print(f"  세션 워밍업 실패 — 200 인데 쿠키가 0개다 (지문 {imp})")
+            return False
+
+        print(f"  세션 워밍업 완료 (쿠키 {len(_session_cookies)}개, 지문 {imp})")
         time.sleep(random.uniform(5, 10))
+        return True
     except Exception as e:
-        print(f"  세션 워밍업 실패 (무시): {e}")
+        print(f"  세션 워밍업 실패 (지문 {imp}): {e}")
+        return False
+
+
+def warm_session_retry() -> bool:
+    """막히면 지문을 바꿔 가며 다시 깨운다. 체인을 다 돌면 포기한다."""
+    tries = len(_IMPERSONATE_CHAIN) if _HAS_CF else 1
+    for i in range(tries):
+        if warm_session():
+            return True
+        if i < tries - 1:
+            nxt = rotate_impersonate()
+            print(f"    → 지문을 {nxt} 로 바꿔 다시 깨운다 ({i + 2}/{tries})")
+            time.sleep(random.uniform(5, 12))
+    print("  세션 워밍업 전부 실패 — 지문 체인이 통째로 막혔다")
+    return False
 
 
 def fetch_ranking(disp_cat: str, flt_cat: str | None) -> list[dict]:
-    """카테고리 베스트 페이지에서 {goods_no, name} 순위 리스트 반환 (403 시 재시도 4회)"""
+    """카테고리 베스트 페이지에서 {goods_no, name} 순위 리스트 반환.
+
+    403 은 '이 지문이 막혔다'는 뜻이라 같은 조건으로 다시 때려야 소용없다.
+    지문을 바꿔 끼운 뒤 재시도한다. 예전엔 2번만 시도하면서 로그에는
+    '(시도 2/4)' 라고 찍어서, 로그를 보면 4번 시도하고 포기한 줄 알았다.
+    """
     params = {'dispCatNo': disp_cat, 'pageIdx': 1, 'rowsPerPage': ROWS_PER_PAGE}
     if flt_cat:
         params['fltDispCatNo'] = flt_cat
 
-    # 즉각 1회 재시도 (짧은 대기) — 긴 대기는 run()의 post-run 재시도에서 처리
-    retry_waits = [0, random.uniform(15, 25)]
+    # 긴 대기는 run()의 post-run 재시도에서 처리한다. 여기선 짧게 끊는다.
+    attempts = len(_IMPERSONATE_CHAIN) if _HAS_CF else 2
     last_err = None
 
-    for attempt in range(2):
+    for attempt in range(attempts):
         if attempt > 0:
-            wait = retry_waits[attempt]
-            print(f"    → {wait:.0f}초 대기 후 즉각 재시도...")
-
+            wait = random.uniform(15, 25)
+            print(f"    → {wait:.0f}초 대기 후 재시도 "
+                  f"({attempt + 1}/{attempts}, 지문 {_impersonate() or '없음'})...")
             time.sleep(wait)
 
         try:
-            kwargs = dict(
-                params=params,
-                headers=HEADERS,
-                cookies=_session_cookies if _session_cookies else None,
-                timeout=25,
-            )
-            if _IMPERSONATE:
-                r = cf_requests.get('https://www.oliveyoung.co.kr/store/main/getBestList.do',
-                                    impersonate=_IMPERSONATE, **kwargs)
-            else:
-                r = cf_requests.get('https://www.oliveyoung.co.kr/store/main/getBestList.do', **kwargs)
+            r = _get(BEST_URL, HEADERS['Referer'],
+                     params=params,
+                     cookies=_session_cookies if _session_cookies else None,
+                     timeout=25)
 
             if r.status_code == 403:
-                last_err = ValueError(f"HTTP 403 (시도 {attempt+1}/4)")
+                last_err = ValueError(
+                    f"HTTP 403 (시도 {attempt + 1}/{attempts}, "
+                    f"지문 {_impersonate() or '없음'})")
+                if _HAS_CF and attempt < attempts - 1:
+                    rotate_impersonate()
                 continue
             if r.status_code != 200:
                 raise ValueError(f"HTTP {r.status_code}")
             if len(r.text) < 1000:
-                raise ValueError(f"응답이 너무 짧음 ({len(r.text)}bytes) — 차단 의심")
+                # 200 인데 본문이 없으면 차단 페이지다. 이것도 지문을 바꾼다.
+                last_err = ValueError(f"응답이 너무 짧음 ({len(r.text)}bytes) — 차단 의심")
+                if _HAS_CF and attempt < attempts - 1:
+                    rotate_impersonate()
+                continue
 
             soup = BeautifulSoup(r.text, 'html.parser')
             seen = set()
@@ -273,7 +351,7 @@ def fetch_ranking(disp_cat: str, flt_cat: str | None) -> list[dict]:
         except Exception as e:
             last_err = e
 
-    raise last_err or ValueError("2회 시도 실패")
+    raise last_err or ValueError(f"{attempts}회 시도 실패")
 
 
 def _seed_top_competitors(conn, our_goods: set, top_n: int = 5):
@@ -331,7 +409,7 @@ def run():
         total_saved = 0
         failed_cats: list[tuple[str, str, str | None]] = []
 
-        warm_session()
+        warm_session_retry()
 
         for cat_name, disp, flt in CATEGORIES:
             print(f"[{cat_name}] 수집 중...")
@@ -350,7 +428,7 @@ def run():
         if failed_cats:
             print(f"\n[재시도] 실패한 {len(failed_cats)}개 카테고리 재수집 시작...")
             time.sleep(random.uniform(60, 90))
-            warm_session()
+            warm_session_retry()
             for cat_name, disp, flt in failed_cats:
                 print(f"[{cat_name}] 재시도 중...")
                 try:

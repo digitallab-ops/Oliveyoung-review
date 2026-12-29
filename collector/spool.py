@@ -51,12 +51,12 @@ def _write(kind: str, name: str, payload: dict) -> str:
 
 # ── 받기 (DB 불필요) ────────────────────────────────────
 def collect_rankings() -> int:
-    from collector.rank_collector import CATEGORIES, fetch_ranking, warm_session
+    from collector.rank_collector import CATEGORIES, fetch_ranking, warm_session_retry
 
     now = datetime.now(KST)
     stamp = f"{now.date()}_{now.hour:02d}"
     done = 0
-    warm_session()
+    warm_session_retry()
     for cat_name, disp, flt in CATEGORIES:
         name = f"{stamp}_{cat_name}"
         if os.path.exists(os.path.join(SPOOL, "rankings", name + ".json.gz")):
