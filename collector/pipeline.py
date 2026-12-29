@@ -51,16 +51,78 @@ def _cf_get(url, **kwargs):
     return requests.get(url, **kwargs)
 
 
+# ── 리뷰 API 요청 간 최소 간격 ──────────────────────────────
+# m.oliveyoung.co.kr/review/api 는 IP 단위로 쿼터를 센다. 넘기면 429 가
+# '다음 요청부터 잠깐' 이 아니라 몇 시간 동안 돌아온다.
+#
+# 2026-12-12·19·26 (모두 토요일) 에 competitor_pipeline 이 낮에 5,386 →
+# 6,434 → 7,381 건을 받고 끝낸 뒤, 그날 16:00 과 17:10 의 리뷰 수집이
+# '첫 요청부터' 429 였다. 12/19·12/26 은 다음날 06:00 까지도 막혀 있다가
+# 07:10 에 풀렸다. 받은 양이 늘수록 막힌 시간도 길어졌다.
+# 같은 run 의 1단계(브랜드 목록, www 호스트)는 46개를 정상으로 받았으니
+# IP 가 통째로 막힌 게 아니라 리뷰 API 쿼터만 바닥난 것이다.
+#
+# 그래서 '요청 뒤에 쉰다'가 아니라 '요청과 요청 사이 최소 간격을 지킨다'로
+# 둔다. 앞 요청이 오래 걸렸으면 그만큼 덜 쉰다 — 전체 시간은 거의 그대로인데
+# 순간 요청률에는 상한이 생긴다. 호출하는 쪽이 자기 몫을 정한다.
+_MIN_INTERVAL = 0.0
+_last_request_at = 0.0
+
+
+def set_min_interval(seconds: float) -> None:
+    """이 프로세스가 리뷰 API 를 때릴 최소 간격(초). 0 이면 제한 없음."""
+    global _MIN_INTERVAL
+    _MIN_INTERVAL = max(0.0, float(seconds))
+
+
+def _throttle() -> None:
+    global _last_request_at
+    if _MIN_INTERVAL > 0:
+        # 정확히 같은 간격으로 보내면 그 자체가 티가 난다. 바닥만 지키고
+        # 그 위로 30% 까지 흔든다.
+        want = _MIN_INTERVAL * random.uniform(1.0, 1.3)
+        gap = time.monotonic() - _last_request_at
+        if gap < want:
+            time.sleep(want - gap)
+    _last_request_at = time.monotonic()
+
+
+# 429 는 5xx 와 성격이 다르다. 5xx 는 서버가 잠깐 흔들린 것이라 1초 뒤에
+# 다시 물어보면 되지만, 429 는 '너무 많이 보냈다'는 뜻이라 같은 속도로
+# 네 번 더 두드리면 쿼터만 더 깎는다. 그래서 따로, 더 느리게 센다.
+RATE_LIMIT_BACKOFF_BASE = 2.0   # 2 → 4 → 8 → 16s (기존 1 → 2 → 4 → 8s)
+RATE_LIMIT_BACKOFF_CAP = 20.0   # 한 번에 이 이상은 안 기다린다
+RETRY_AFTER_CAP = 60.0          # 서버가 더 길게 불러도 여기서 끊는다
+
+
+def _retry_after_seconds(res) -> float | None:
+    """서버가 Retry-After 로 알려준 대기 시간. 없거나 못 읽으면 None."""
+    try:
+        raw = (res.headers or {}).get('Retry-After')
+    except Exception:
+        return None
+    if not raw:
+        return None
+    try:
+        # 초 단위 정수가 표준이다. HTTP-date 형식은 이 API 가 쓰지 않는다.
+        return max(0.0, min(float(str(raw).strip()), RETRY_AFTER_CAP))
+    except (TypeError, ValueError):
+        return None
+
+
 def cf_request_with_retries(method: str, url: str, max_retries: int = 5, backoff_base: float = 1.0, **kwargs):
     """요청에 대한 재시도/백오프 래퍼.
     - 429, 5xx 응답 및 일시적 네트워크 오류에 대해 재시도
     - 지수 백오프 + 랜덤 지터 적용
+    - 429 는 RATE_LIMIT_BACKOFF_* 로 따로, 더 느리게 센다
+    - 서버가 Retry-After 를 주면 그 값을 우선한다
     """
     # 403 은 '지문이 막혔다'는 뜻이라 같은 조건으로 다시 때려야 소용없다.
     # 지문을 바꿔 끼운 뒤 재시도한다. 체인을 다 돌면 포기한다.
-    retry_statuses = {429, 500, 502, 503, 504}
+    retry_statuses = {500, 502, 503, 504}
     blocked_statuses = {403}
     for attempt in range(1, max_retries + 1):
+        _throttle()
         try:
             if method.lower() == 'get':
                 res = _cf_get(url, **kwargs)
@@ -89,6 +151,22 @@ def cf_request_with_retries(method: str, url: str, max_retries: int = 5, backoff
             print(f"    HTTP 403 — 브라우저 지문을 {nxt} 로 바꿔 재시도 "
                   f"{attempt}/{max_retries}")
             time.sleep(1.0 + random.uniform(0, 0.5))
+            continue
+
+        if res.status_code == 429:
+            if attempt == max_retries:
+                return res
+            asked = _retry_after_seconds(res)
+            if asked is not None:
+                sleep = asked
+                why = f"Retry-After {asked:.0f}s"
+            else:
+                sleep = min(RATE_LIMIT_BACKOFF_BASE * (2 ** (attempt - 1)),
+                            RATE_LIMIT_BACKOFF_CAP) + random.uniform(0, 1.0)
+                why = "백오프"
+            print(f"    HTTP 429 수신, 재시도 {attempt}/{max_retries} "
+                  f"대기 {sleep:.1f}s ({why})")
+            time.sleep(sleep)
             continue
 
         if res.status_code in retry_statuses:
@@ -265,7 +343,8 @@ retry_statuses_for_block = {429, 500, 502, 503, 504}
 MAX_BLOCKED_STREAK = 3
 
 
-def fetch_new_review_ids(goods_no: str, existing_ids: set, size: int = 50) -> list[int]:
+def fetch_new_review_ids(goods_no: str, existing_ids: set, size: int = 50,
+                         max_ids: int | None = None) -> list[int]:
     """cursor 엔드포인트로 신규 리뷰 ID 수집.
     - USEFUL_SCORE_DESC + RATING_DESC + RATING_ASC 3개 정렬로 수집
     - 각 정렬당 최대 500개, 3개 합산 최대 ~1,300개 고유 리뷰
@@ -278,6 +357,15 @@ def fetch_new_review_ids(goods_no: str, existing_ids: set, size: int = 50) -> li
     실제로 500개를 꽉 채운 상품 82개에서 1~2점 리뷰가 3.9%(상품당 20개)뿐이었다.
     번갈아 섞으면 몇 개를 자르든 세 정렬이 고르게 남는다.
 
+    max_ids 를 주면 그만큼만 모이면 페이지를 더 넘기지 않는다. 안 주면
+    예전처럼 끝까지 받는다(pipeline.run, backfill 은 전부 쓴다).
+
+    왜 필요한가: competitor_pipeline 은 상품당 150개만 쓰면서도 이 함수가
+    정렬마다 500개를 끝까지 받아오게 두고 있었다 — 상품 하나에 cursor 요청
+    약 30번을 보내 1,500개를 받고 1,350개를 버렸다. 토요일 run 이 상품
+    52개를 돌면 버리려고 보낸 요청만 1,400번이다. 그게 리뷰 API 쿼터를
+    깎아 그날 16:00·17:10 리뷰 수집을 첫 요청부터 429 로 만들었다.
+
     부수효과: 3개 정렬이 전부 429/5xx/무응답이면 _LAST_FETCH_BLOCKED 를 True 로 둔다.
     """
     global _LAST_FETCH_BLOCKED
@@ -286,6 +374,13 @@ def fetch_new_review_ids(goods_no: str, existing_ids: set, size: int = 50) -> li
     seen_this_run = set()
     by_sort = {st: [] for st in sort_types}
     blocked_sorts = 0
+
+    # 호출하는 쪽은 번갈아 섞인 결과를 앞에서 자르므로, 정렬당 max_ids/3 이면
+    # 산술적으로 충분하다. 다만 한 정렬이 일찍 마르면 모자라므로 절반까지
+    # 여유를 둔다. 150개를 원하면 정렬당 75개 = 2페이지 — 10페이지가 2페이지가 된다.
+    per_sort_cap = None
+    if max_ids and max_ids > 0:
+        per_sort_cap = -(-max_ids // 2)  # ceil(max_ids / 2)
 
     for sort_type in sort_types:
         cursor_id = None
@@ -349,6 +444,10 @@ def fetch_new_review_ids(goods_no: str, existing_ids: set, size: int = 50) -> li
             if not has_next:
                 break
 
+            # 쓸 만큼 모였으면 더 안 넘긴다. 받아서 버릴 페이지가 쿼터를 깎는다.
+            if per_sort_cap is not None and len(by_sort[sort_type]) >= per_sort_cap:
+                break
+
             page += 1
             time.sleep(random.uniform(0.5, 1.0))
 
@@ -380,8 +479,14 @@ def fetch_review_detail(review_id: int, retries: int = 3) -> dict | None:
         return None
 
 
+# 자사 리뷰 run 의 요청 간격. 상품 46개 × 신규 수십 건이라 원래도 가볍다.
+# 기존 sleep(0.5~1.0) 과 같은 수준에 바닥만 깔아 둔다 — 느려지지 않는다.
+MIN_INTERVAL_OWN = 0.7
+
+
 def run():
     print(f"=== 올리브영 리뷰 수집 시작 ({datetime.now().strftime('%Y-%m-%d %H:%M')}) ===\n")
+    set_min_interval(MIN_INTERVAL_OWN)
 
     conn = get_conn()
     conn.autocommit = True

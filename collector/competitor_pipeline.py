@@ -32,6 +32,36 @@ from collector.pipeline import fetch_new_review_ids, fetch_review_detail, revali
 # 보다 부정 신호가 오히려 많다.
 MAX_REVIEWS_PER_PRODUCT = 150
 
+# 이 run 이 리뷰 API 를 때릴 최소 간격.
+#
+# 2026-12-12·19·26 (토) 이 run 이 각각 5,386 / 6,434 / 7,381 건을 받고 낮
+# 12시쯤 끝난 뒤, 같은 날 16:00 과 17:10 의 자사 리뷰 수집이 '첫 요청부터'
+# 429 였다. 12/19·12/26 은 다음날 06:00 까지 막혀 있다가 07:10 에 풀렸다.
+# 받은 양이 늘수록 막힌 시간도 길어졌다 — IP 쿼터를 이 run 이 다 쓴 것이다.
+# 12/11 에 이 수집기를 120분으로 늘리기 전(상품 2개·300건)에는 그날 16:00 이
+# 멀쩡했다. 늘린 다음 토요일인 12/12 부터 매주 터졌다.
+#
+# 낭비를 먼저 걷어냈다: fetch_new_review_ids 에 max_ids 를 넘겨 상품당
+# cursor 요청이 약 30번에서 6번으로 준다(1,500개 받아 1,350개 버리던 것).
+# 받는 리뷰는 글자 하나 안 줄었다 — 정렬별 50/50/50 그대로다.
+#
+# 이 run 은 시간(120분)으로 끊긴다. 그래서 간격을 넓히면 주당 처리 상품 수가
+# 준다. 12/26 실측(상품 52개·요청 8,941건·1.24 req/s)을 기준으로 계산하면:
+#
+#   간격    주 상품    주 요청       요청률
+#   0.8s    52개(-0%)  7,671(-14%)  1.09 req/s
+#   0.9s    46개(-11%) 6,834(-24%)  0.97 req/s   ← 지금 값
+#   1.1s    38개(-27%) 5,609(-37%)  0.79 req/s
+#
+# 0.9 를 골랐다. 요청량을 1/4 줄이면서 처리량은 11%만 내준다. 1.1 은 남은
+# 1,044개를 5개월에서 7개월로 미뤄 과하다.
+#
+# 다만 이건 완치가 아니라 여유를 만드는 것이다. 쿼터가 '속도'가 아니라 '하루
+# 총량'으로 걸려 있다면(막힌 시간이 받은 양에 비례해 길어진 걸 보면 그쪽이다)
+# 진짜 답은 토요일 한 번에 몰아 받지 말고 평일로 쪼개는 것이다. 그건 작업
+# 스케줄러를 건드리는 일이라 여기서 하지 않았다.
+MIN_INTERVAL_COMPETITOR = 0.9
+
 # 랭킹에 안 나오는 경쟁사는 뒤로 미룬다. 2,349개 중 1,000개 가까이가 최근 30일
 # 랭킹에 한 번도 안 나왔다. 그런 상품의 리뷰를 500개씩 모으느라 정작 지금
 # 싸우고 있는 상품을 못 보고 있었다. 다시 랭킹에 들면 자동으로 대상이 된다.
@@ -80,6 +110,9 @@ def _stamp(conn, goods_no):
 
 def run(minutes: int = 0, limit: int = 0):
     print(f"=== 경쟁사 리뷰 수집 시작 ({datetime.now().strftime('%Y-%m-%d %H:%M')}) ===\n")
+    P.set_min_interval(MIN_INTERVAL_COMPETITOR)
+    print(f"  리뷰 API 요청 간격 {MIN_INTERVAL_COMPETITOR}s 이상 "
+          f"· 상품당 최대 {MAX_REVIEWS_PER_PRODUCT}개\n")
     deadline = time.monotonic() + minutes * 60 if minutes else None
 
     conn = get_conn()
@@ -117,7 +150,10 @@ def run(minutes: int = 0, limit: int = 0):
                 print(f"\n  [한도] 상품 {limit}개를 처리했다. {i+1}/{len(targets)} 에서 접는다.")
                 break
 
-            new_ids = fetch_new_review_ids(goods_no, existing_ids)
+            # 쓸 만큼만 받는다. 어차피 아래에서 [:150-have] 로 자른다.
+            new_ids = fetch_new_review_ids(
+                goods_no, existing_ids,
+                max_ids=max(1, MAX_REVIEWS_PER_PRODUCT - have))
 
             # 세 정렬이 전부 막혔다. 계속 두드리면 차단만 깊어진다.
             # pipeline.run 과 같은 판단 기준을 쓴다.
