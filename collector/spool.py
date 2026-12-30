@@ -89,7 +89,7 @@ def collect_promos() -> int:
     from collector.promo_collector import (
         OLIVEPICK_CAT, OLIVEPICK_CAT_MONTH, HOTDEAL_CONDITIONS, make_session,
         fetch_olivepick_catno, fetch_olivepick, fetch_all_hotdeal,
-        fetch_brand_events)
+        fetch_brand_events, FetchError)
 
     today = date.today()
     today_str = today.strftime("%Y%m%d")
@@ -100,7 +100,13 @@ def collect_promos() -> int:
     # 없는 것은 아예 보관하지 않는다 — 파일 이름이 날짜+유형이라 나중 실행이
     # 앞선 완전한 파일을 덮어쓰고, 그게 그대로 그날 스냅샷이 된다.
     try:
-        catno = fetch_olivepick_catno(s)
+        try:
+            catno = fetch_olivepick_catno(s)
+        except FetchError as e:
+            # 자동 탐색이 막혀도 폴백 판단까지 같이 날리지 않는다. 같은 달이면
+            # 폴백은 여전히 이번 달 기획전이라 받아 둘 값이 있다.
+            print(f"  올영픽 자동 탐색 실패: {str(e).splitlines()[0][:60]}", flush=True)
+            catno = None
         if not catno:
             # promo_collector 와 같은 기준이다. 달이 바뀌면 폴백은 지난달
             # 기획전이라, 그걸 보관해 두면 flush 가 지난달 올영픽을 오늘

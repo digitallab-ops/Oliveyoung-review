@@ -250,7 +250,10 @@ CHECKS: list[Check] = [
         sql="""SELECT COUNT(*) FROM promo_items
                WHERE promo_type = 'olivepick' AND collected_at::date = CURRENT_DATE""",
         threshold=50, unit='개',
-        hint='promo_collector — dispCatNo 형식이 또 바뀌었을 수 있음. 정상 200~300개',
+        # 2026-12-30: 이 힌트가 dispCatNo 를 먼저 의심하게 만들었는데, 실제
+        # 원인은 지문(chrome124)이 403 으로 막힌 것이었다. dispCatNo 는 그대로였다.
+        # 막힌 쪽이 훨씬 잦으니 로그부터 보게 한다.
+        hint='promo_collector — 로그에서 403/차단부터 확인. 그 다음이 dispCatNo 교체. 정상 200~300개',
     ),
     Check(
         stage='olivepick', label='오늘의 특가 수집',
