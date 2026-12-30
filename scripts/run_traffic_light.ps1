@@ -251,8 +251,12 @@ foreach ($j in $jobs) {
         continue
     }
     if (-not $j.NextRun) {
-        Add-Bad 'red' "작업 예정 없음 $($j.Name) — 다음 실행 예정이 비어 있다" `
-                '트리거가 없거나 만료됐다. 이대로면 영영 안 돈다'
+        # 부팅·로그온으로만 뜨는 작업은 기계가 켜져 있는 동안 예정이 원래 비어
+        # 있다. 그런 작업까지 울리면 매일 거짓 빨강이 하나 붙박이로 생긴다.
+        if ($j.TimeTrig) {
+            Add-Bad 'red' "작업 예정 없음 $($j.Name) — 다음 실행 예정이 비어 있다" `
+                    '시각 트리거가 있는데 예정이 안 잡혔다. 만료됐는지 보라 — 이대로면 영영 안 돈다'
+        }
         continue
     }
     if ($j.NextRun -lt $now.AddMinutes(-$MISSED_GRACE_MIN)) {

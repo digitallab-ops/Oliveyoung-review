@@ -156,16 +156,28 @@ function Get-OyTaskStatus {
         elseif ($code -eq 267014)               { $class = 'killed' }
         else                                    { $class = 'failed' }
 
+        # 시각으로 뜨는 트리거가 하나라도 있나. 부팅·로그온으로만 뜨는 작업은
+        # 기계가 켜져 있는 동안 '다음 실행 예정' 이 원래 비어 있다. 그걸
+        # '트리거가 없다' 로 읽으면 그런 작업은 매일 거짓 빨강이 된다.
+        $hasTimeTrigger = $false
+        foreach ($tr in $t.Triggers) {
+            if ("$($tr.CimClass.CimClassName)" -match 'Time|Daily|Weekly|Monthly') {
+                $hasTimeTrigger = $true
+                break
+            }
+        }
+
         $when = if ($i.LastRunTime) { $i.LastRunTime.ToString('MM-dd HH:mm') } else { '-' }
         [PSCustomObject]@{
-            Name    = $t.TaskName
-            Code    = $code
-            State   = $state
-            LastRun = $i.LastRunTime
-            NextRun = $i.NextRunTime
-            When    = $when
-            Class   = $class
-            Line    = ("{0,-24} {1}  결과={2}" -f $t.TaskName, $when, $code)
+            Name       = $t.TaskName
+            Code       = $code
+            State      = $state
+            LastRun    = $i.LastRunTime
+            NextRun    = $i.NextRunTime
+            TimeTrig   = $hasTimeTrigger
+            When       = $when
+            Class      = $class
+            Line       = ("{0,-24} {1}  결과={2}" -f $t.TaskName, $when, $code)
         }
     }
 }
