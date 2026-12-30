@@ -53,6 +53,10 @@ from collector import coupang_rank as CR  # noqa: E402
 
 # ---------------------------------------------------------------- 가짜 부품
 
+OUR_NAME = "셀퓨전씨 레이저 썬스크린 100"
+RIVAL_NAME = "라운드랩 자작나무 선크림"
+
+
 class FakeCursor:
     """RealDictCursor 흉내 — fetchall 이 dict 를 돌려준다."""
 
@@ -70,7 +74,11 @@ class FakeCursor:
         self.conn.executed.append((sql, params))
         if self.conn.raise_on_select:
             raise self.conn.raise_on_select
-        self._rows = [{"product_id": pid} for pid in self.conn.our_ids]
+        # is_ours = TRUE 인 순위 행만 돌아온다고 보면 된다. 그 행이 '왜'
+        # TRUE 인지(이름이냐 ID 냐)는 DB 에 남지 않는다 — 그래서 상품명을
+        # 같이 받아야 한다.
+        self._rows = [{"product_id": pid, "product_name": name}
+                      for pid, name in self.conn.rows]
 
     def fetchall(self):
         return self._rows
@@ -80,8 +88,9 @@ class FakeCursor:
 
 
 class FakeConn:
-    def __init__(self, our_ids=(), raise_on_select=None):
-        self.our_ids = list(our_ids)
+    def __init__(self, rows=(), raise_on_select=None):
+        # rows: [(product_id, product_name), ...] — is_ours 로 저장돼 있는 순위 행
+        self.rows = [tuple(r) for r in rows]
         self.raise_on_select = raise_on_select
         self.executed = []
         self.autocommit = False
@@ -159,7 +168,7 @@ def _run_offline(conn, **overrides):
 
 def test_조회_대상이_순위_테이블이다():
     """없는 컬럼(products.is_ours) 대신 실제로 값이 있는 테이블을 읽는다."""
-    conn = FakeConn(our_ids=["1", "2"])
+    conn = FakeConn(rows=[("1", OUR_NAME), ("2", OUR_NAME)])
     CR._load_our_product_ids(conn)
 
     sql, params = conn.executed[0]
@@ -167,17 +176,57 @@ def test_조회_대상이_순위_테이블이다():
     assert "category_rankings" in sql
     # 쿠팡 products 에는 is_ours 컬럼이 없다. 다시 생기면 안 된다.
     assert "FROM products" not in sql
+    # 상품명을 같이 받아야 '왜 TRUE 인지'를 되짚을 수 있다.
+    assert "product_name" in sql
     assert params == (CR.OUR_ID_LOOKBACK_DAYS, CR.OUR_ID_LOOKBACK_DAYS)
 
 
 def test_두_테이블의_합집합을_돌려준다():
-    conn = FakeConn(our_ids=["1", "2", "2", "3"])
+    conn = FakeConn(rows=[("1", OUR_NAME), ("2", OUR_NAME),
+                          ("2", OUR_NAME), ("3", OUR_NAME)])
     assert CR._load_our_product_ids(conn) == {"1", "2", "3"}
 
 
 def test_조회가_비면_빈_집합():
-    conn = FakeConn(our_ids=[])
+    conn = FakeConn(rows=[])
     assert CR._load_our_product_ids(conn) == set()
+
+
+def test_id_로_찍힌_자사표시가_다음_판정의_근거가_되지_않는다():
+    """오탐이 스스로 갱신되던 순환을 재현한다 (2026-12-30 PR #8 검증 지적).
+
+    예전 동작:
+      1세대  ID 5 가 자사 이름으로 한 번 잡힌다            → 집합에 들어온다
+      2세대  같은 자리에 타사 상품이 올라온다               → 이름은 타사인데
+             ID 가 집합에 있으니 is_ours=TRUE 로 저장된다
+      3세대  그 TRUE 행이 다시 30일 조회에 잡힌다           → 집합에 계속 남는다
+      → 2~3세대가 서로를 먹여 살려 창이 있어도 영영 안 빠지고,
+        coupang_pipeline 이 그 타사 상품의 리뷰까지 자사로 긁어 간다.
+    """
+    saved = set(CR._our_product_ids)
+    try:
+        # 1세대 — 이름으로 제대로 잡혔다
+        CR._our_product_ids = CR._load_our_product_ids(
+            FakeConn(rows=[("5", OUR_NAME)]))
+        assert CR._our_product_ids == {"5"}
+
+        # 2세대 — 같은 ID 가 타사 이름으로 바뀌었다.
+        # 고치기 전에는 ID 때문에 True 였다. 이름이 있으면 ID 가 못 뒤집는다.
+        assert CR._is_ours("5", RIVAL_NAME) is False
+        # 이름이 아예 안 잡힌 줄은 여전히 구제한다 — 이게 이 집합의 유일한 쓸모다
+        assert CR._is_ours("5", "") is True
+
+        # 3세대 — 2세대가 저장했을 법한 행(타사 이름 + is_ours=TRUE)이
+        # 다시 조회돼도 집합을 연장하지 못한다.
+        assert CR._load_our_product_ids(
+            FakeConn(rows=[("5", RIVAL_NAME)])) == set()
+
+        # 이름이 빈 채로 저장된 행도 마찬가지다. ID 로 찍은 TRUE 가
+        # 자기 자신을 근거로 되살아나면 안 된다.
+        assert CR._load_our_product_ids(FakeConn(rows=[("5", "")])) == set()
+        assert CR._load_our_product_ids(FakeConn(rows=[("5", None)])) == set()
+    finally:
+        CR._our_product_ids = saved
 
 
 def test_조회_실패를_삼키지_않는다():
@@ -204,7 +253,7 @@ def test_run_이_실패를_로그로_남기고_계속_간다():
 
 
 def test_run_이_불러온_개수를_찍는다():
-    conn = FakeConn(our_ids=["10", "11", "12"])
+    conn = FakeConn(rows=[("10", OUR_NAME), ("11", OUR_NAME), ("12", OUR_NAME)])
     out = _run_offline(conn)
 
     assert "자사 product_id 3개 로드" in out
@@ -214,15 +263,15 @@ def test_run_이_불러온_개수를_찍는다():
 
 def test_run_이_0개면_경고한다():
     """차단으로 순위가 비는 날과 구분이 돼야 한다."""
-    conn = FakeConn(our_ids=[])
+    conn = FakeConn(rows=[])
     out = _run_offline(conn)
 
     assert "자사 product_id 0개 로드" in out
     assert "[경고] 최근 순위 기록에 자사 상품이 한 건도 없다" in out
 
 
-def test_이름이_비어도_id_로_자사를_집는다():
-    """이 로드가 실제로 버는 것. 광고 칸·캐러셀은 상품명이 비어 오기도 한다."""
+def test_이름이_비어야만_id_가_구제한다():
+    """이 로드가 버는 것의 전부. 이름이 있으면 이름이 이긴다."""
     saved = set(CR._our_product_ids)
     try:
         CR._our_product_ids = set()
@@ -230,10 +279,14 @@ def test_이름이_비어도_id_로_자사를_집는다():
 
         CR._our_product_ids = {"7777"}
         assert CR._is_ours("7777", "") is True
+        assert CR._is_ours("7777", "   ") is True      # 공백뿐이어도 '비었다'
+        assert CR._is_ours("7777", RIVAL_NAME) is False  # 이름이 있으면 이름이 이긴다
+
         # 이름만으로도 되던 판정은 그대로여야 한다
         assert CR._is_ours("8888", "셀퓨전씨 레이저 썬스크린") is True
         assert CR._is_ours("8888", "Cell Fusion C Toning Sunscreen") is True
-        assert CR._is_ours("9999", "라운드랩 자작나무 선크림") is False
+        assert CR._is_ours("9999", RIVAL_NAME) is False
+        assert CR._is_ours("9999", "") is False        # 모르는 ID 는 구제 안 된다
     finally:
         CR._our_product_ids = saved
 
