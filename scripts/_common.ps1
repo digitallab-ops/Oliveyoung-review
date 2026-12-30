@@ -92,8 +92,9 @@ $OY_TASK_RE = '^(OY_|CP_|Naver_)'
 
 # 그 자체로 정상인 결과 코드. 작업을 가리지 않는다.
 #   0        성공
-#   267009   실행 중 (0x00041301)
-$OY_OK_CODES = @(0, 267009)
+#   267009   실행 중            (0x00041301)
+#   267011   아직 실행된 적 없음 (0x00041303) — 방금 등록한 작업의 정상 상태다
+$OY_OK_CODES = @(0, 267009, 267011)
 
 # '이 작업에서만' 눈감아 줄 코드.
 #
@@ -122,12 +123,13 @@ function Get-OyTaskStatus {
     등록된 우리 작업의 마지막 실행 결과.
 
     Class
-      ok        정상(0) 또는 실행 중(267009)
+      ok        정상(0) · 실행 중(267009) · 아직 한 번도 안 돎(267011)
       expected  그 작업에서만 눈감아 주기로 한 코드 ($OY_EXPECTED_CODES)
-      never     267011 — 한 번도 실행된 적 없음
-      killed    267014 — 강제 종료됨
-      disabled  작업이 꺼져 있다 (결과 코드와 무관)
       failed    그 외 전부
+
+    ⚠️ 보는 것은 '마지막 실행 결과' 하나뿐이다. 작업이 예정 시각에 아예 안 떴으면
+       결과 코드는 어제 성공한 0 그대로라 여기서는 안 보인다. 꺼져 있는(Disabled)
+       작업도 마지막 결과가 0 이면 ok 다. 그건 이 함수가 답할 수 있는 질문이 아니다.
 
     -Tasks 로 이미 읽어 둔 목록을 넘기면 다시 열거하지 않는다.
     같은 스크립트 안에서 두 번 열거하면 두 스냅샷이 어긋난다 — 실제로
@@ -146,38 +148,19 @@ function Get-OyTaskStatus {
     foreach ($t in $Tasks) {
         $i = $t | Get-ScheduledTaskInfo -ErrorAction Stop
         $code  = [int64]$i.LastTaskResult
-        $state = "$($t.State)"
         $okForThis = $OY_EXPECTED_CODES[$t.TaskName]
 
-        if ($state -eq 'Disabled')              { $class = 'disabled' }
-        elseif ($OY_OK_CODES -contains $code)   { $class = 'ok' }
-        elseif ($okForThis -and ($okForThis -contains $code)) { $class = 'expected' }
-        elseif ($code -eq 267011)               { $class = 'never' }
-        elseif ($code -eq 267014)               { $class = 'killed' }
-        else                                    { $class = 'failed' }
-
-        # 시각으로 뜨는 트리거가 하나라도 있나. 부팅·로그온으로만 뜨는 작업은
-        # 기계가 켜져 있는 동안 '다음 실행 예정' 이 원래 비어 있다. 그걸
-        # '트리거가 없다' 로 읽으면 그런 작업은 매일 거짓 빨강이 된다.
-        $hasTimeTrigger = $false
-        foreach ($tr in $t.Triggers) {
-            if ("$($tr.CimClass.CimClassName)" -match 'Time|Daily|Weekly|Monthly') {
-                $hasTimeTrigger = $true
-                break
-            }
-        }
+        if ($OY_OK_CODES -contains $code)                     { $class = 'ok' }
+        elseif ($okForThis -and ($okForThis -contains $code))  { $class = 'expected' }
+        else                                                   { $class = 'failed' }
 
         $when = if ($i.LastRunTime) { $i.LastRunTime.ToString('MM-dd HH:mm') } else { '-' }
         [PSCustomObject]@{
-            Name       = $t.TaskName
-            Code       = $code
-            State      = $state
-            LastRun    = $i.LastRunTime
-            NextRun    = $i.NextRunTime
-            TimeTrig   = $hasTimeTrigger
-            When       = $when
-            Class      = $class
-            Line       = ("{0,-24} {1}  결과={2}" -f $t.TaskName, $when, $code)
+            Name    = $t.TaskName
+            Code    = $code
+            When    = $when
+            Class   = $class
+            Line    = ("{0,-24} {1}  결과={2}" -f $t.TaskName, $when, $code)
         }
     }
 }

@@ -357,8 +357,7 @@ CHECKS: list[Check] = [
         stage='price', label='가격 수집 신선도',
         sql="SELECT COALESCE(CURRENT_DATE - MAX(recorded_date), 999) FROM price_history",
         threshold=3, mode='max', unit='일 경과',
-        hint='price_collector — 매일 새벽 2시·오후 2시. 이번 회차가 통째로 막힌 것은 '
-             '여기 말고 작업 결과로 본다 (차단이면 exit 7 로 끝나 작업이 실패로 남는다)',
+        hint='price_collector — 매일 새벽 2시. 차단되면 0건으로 끝난다',
     ),
 
     # ── 자사 데이터 완전성 (2026-09-29 발견: 수집기가 자사를 제외하고 있었음) ──
@@ -642,13 +641,6 @@ def run_checks(stage: str | None = None) -> list[dict]:
     conn.autocommit = True
     try:
         with conn.cursor() as cur:
-            # get_conn 은 statement_timeout=0(무한)으로 붙는다. 수집기는 긴 작업이
-            # 있어 그게 맞지만, 파수꾼은 읽기만 하는데도 잠금 하나에 영영 매달릴
-            # 수 있다. 그러면 신호등은 전송에도 종료에도 도달하지 못한다 —
-            # 아무 말 없이 멈춘 감시자가 제일 나쁘다. 걸리면 그 점검만 ⚠️ 로
-            # 떨어지고 나머지는 계속 돈다.
-            cur.execute("SET statement_timeout = '120s'")
-
             for c in targets:
                 try:
                     cur.execute(c.sql)

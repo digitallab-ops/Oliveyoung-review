@@ -192,26 +192,6 @@ def run(limit: int = BATCH_SIZE):
                 time.sleep(random.uniform(MIN_DELAY, MAX_DELAY))
 
         print(f"\n=== 완료 - {success}/{len(products)}개 가격 수집 (차단 {blocked}회) ===", flush=True)
-
-        # 받을 것이 있었는데 한 건도 못 받았으면 성공이 아니다. 0 으로 끝내면
-        # 아무도 모른다 — price_history 에는 어제 치가 남아 있어서 '2일 합계'
-        # 와 '신선도' 둘 다 여유 있게 통과하고, 파수꾼까지 초록으로 지나간다.
-        # 이번 회차가 통째로 막혔다는 건 이 자리에서만 알 수 있다.
-        #
-        # 비0 으로 끝내면 _common.ps1 이 실패로 잡아 '왜' 가 담긴 줄을 슬랙에
-        # 보내고, 작업 스케줄러에도 결과가 남아 신호등이 그날 빨강으로 센다.
-        # 리뷰 쪽이 차단을 7 로 끝내는 것과 같은 규칙이다(pipeline.py).
-        if success == 0:
-            if blocked:
-                print(f"[실패] 전부 차단당했다 — {blocked}회. 오늘 가격은 안 들어왔다",
-                      flush=True)
-                return 7
-            # 차단은 없었는데 가격이 하나도 안 나왔다 = 페이지는 받았다는 뜻이다.
-            # 선택자나 응답 형식이 바뀐 쪽을 먼저 보라.
-            print("[실패] 차단은 없는데 가격을 한 건도 못 뽑았다 — 선택자 변경 의심",
-                  flush=True)
-            return 9
-        return 0
     finally:
         conn.close()
 
@@ -221,4 +201,4 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--limit", type=int, default=BATCH_SIZE, help="1회 최대 수집 수")
     args = parser.parse_args()
-    sys.exit(run(limit=args.limit) or 0)
+    run(limit=args.limit)

@@ -12,16 +12,7 @@
 신호등은 **이상이 없어도 매일 한 통 보낸다.** 그 한 통이 "이 체계는 살아
 있다"는 증거 노릇을 한다. 안 오면 그 자체가 신호다.
 
-## 모르는 것을 초록으로 두지 않는다
-
-이 스크립트가 지켜야 할 단 하나의 성질이다. 판정에 필요한 것을 못 구했으면
-초록이 아니라 **판정 불가(빨강)** 이고, 종료 코드도 다르다.
-
-    0  판정을 마쳤고 전송도 됐다 (빨강이어도 0 — 보고하는 게 일이다)
-    2  판정 불가 — 파수꾼이 못 돌았거나, 출력이 깨졌거나, 작업 목록을 못 읽었다
-    3  판정은 했는데 전송에 실패했다 (아무도 그 보고를 못 봤다)
-
-## 점검을 새로 하지 않는다
+## 두 가지만 본다
 
 판정 기준은 이미 두 군데에 있고, 그 둘을 그대로 읽기만 한다.
   - 데이터가 들어왔나      → collector/sentinel.py 의 CHECKS (`--json` 으로 받는다)
@@ -29,18 +20,28 @@
 점검 체계를 한 벌 더 만들면 반드시 어긋난다 — 신호등은 초록인데 파수꾼은
 울리는 식으로. 여기서 하는 일은 **모아서 색을 매기고 한 통으로 보내는 것**뿐이다.
 
-## '안 돈 회차' 는 결과 코드로는 안 보인다
+## 모르는 것을 초록으로 두지 않는다
 
-작업이 예정 시각에 아예 뜨지 않으면 결과 코드는 **어제 성공한 0 그대로**다.
-그래서 코드만 보면 초록이다. 트리거를 해석하는 대신, 지난 회차에 본
-'다음 실행 예정' 시각을 파일에 적어 두고 이번 회차에 대조한다
-(logs\traffic_light_state.json). 그 시각이 지났는데 마지막 실행이 그보다
-이르면 그 회차는 그냥 안 돈 것이다. 스케줄을 바꿔도 따라온다 —
-단일 출처는 여전히 작업 스케줄러다.
+판정에 필요한 것을 못 구했으면 초록이 아니라 **판정 불가**이고, 종료 코드도 다르다.
+
+    0  판정을 마쳤고 전송도 됐다 (빨강이어도 0 — 보고하는 게 일이다)
+    2  판정 불가 — 파수꾼이 못 돌았거나, 출력이 깨졌거나, 작업 목록을 못 읽었다
+    3  판정은 했는데 전송에 실패했다 (아무도 그 보고를 못 봤다)
+
+둘이 겹치면(판정 불가인데 그 사실조차 못 보냄) **2 가 이긴다.** 더 근본적인
+고장이 2 이고, 전송 실패는 로그(logs\traffic_light_*.log)에 남는다.
+
+## 안 보는 것 — 알고 비워 둔 자리
+
+**작업이 예정 시각에 아예 안 뜬 것은 못 잡는다.** 작업 스케줄러의 마지막 실행
+결과만 보기 때문이다. 그 경우 결과 코드는 어제 성공한 0 그대로라 초록으로 지나간다.
+꺼져 있는(Disabled) 작업, 지워진 작업도 마찬가지다. 잡으려면 회차마다 예정 시각을
+따로 적어 두고 대조해야 하는데, 그 체계는 이번에 일부러 뺐다 — 신호등이
+'하루 한 통' 이상으로 커지는 것을 원하지 않았다.
 
 ## 색
 
-  🔴 수집이 멈췄거나 신선도가 기준을 넘었다 · 작업이 실패·중단·미실행이다
+  🔴 수집이 멈췄거나 신선도가 기준을 넘었다 · 작업의 마지막 실행이 실패했다
      → 그날 데이터는 영영 복구되지 않는다 (지나간 시각의 랭킹은 소급 수집이 안 된다)
   🟡 가공(이벤트·브리핑·분류·자사 완전성)이 깨졌다 · 아직 기준에 닿지는
      않았지만 바싹 붙었다 · 점검 자체가 못 돌아서 판정을 못 했다
@@ -58,8 +59,7 @@ $ErrorActionPreference = 'Stop'
 $REPO = Split-Path $PSScriptRoot -Parent
 . "$REPO\scripts\_common.ps1"
 
-$now  = Get-Date
-$nowS = $now.ToString('yyyy-MM-dd HH:mm')
+$nowS = Get-Date -Format 'yyyy-MM-dd HH:mm'
 $ICON = @{ red = '🔴'; yellow = '🟡'; green = '🟢' }
 $RULE = '─' * 20
 
@@ -70,46 +70,31 @@ $MAX_LINES = 14
 # 신호등이 전송에도 종료에도 영영 도달하지 못한다 — 그게 제일 조용한 고장이다.
 $SENTINEL_TIMEOUT_MIN = 5
 
-# '예정 시각에 안 돌았다' 를 판정할 때 봐 줄 여유. 방금 뜬 작업과 안 뜬 작업을
-# 가른다. 신호등을 다른 작업의 트리거 시각(:10 등)에 바로 붙여 등록하면
-# 이 여유로도 모자라니, 등록 시각은 비켜서 잡는다 (HANDOVER 3-1).
-$MISSED_GRACE_MIN = 15
-
-# 이보다 오래 '실행 중' 이면 멈춘 것으로 본다. 가장 긴 수집기(경쟁사)가 120분이다.
-$STUCK_HOURS = 4
-
-$STATE_FILE = "$LOG_DIR\traffic_light_state.json"
-
 if (-not (Test-Path $LOG_DIR)) { New-Item -ItemType Directory -Path $LOG_DIR | Out-Null }
 
-# 보고는 보내기 전에 먼저 파일에 남긴다. 전송이 실패해도 무엇을 보려 했는지는 남는다.
-function Write-LightLog([string]$text) {
-    $f = "$LOG_DIR\traffic_light_$(Get-Date -Format 'yyyyMMdd').log"
-    "[$nowS]`n$text`n" | Out-File -Append -Encoding UTF8 $f
-}
-
-# 전송 성공 여부를 돌려준다. -DryRun 이면 보내지 않고 $true.
+# 전송 성공 여부를 돌려준다. 보고는 보내기 전에 먼저 파일에 남긴다 —
+# 전송이 실패해도 무엇을 보려 했는지는 남는다.
 function Out-Light([string]$text) {
     if ($DryRun) {
         Write-Host "--- DRY RUN: 슬랙으로 보내지 않는다 ---" -ForegroundColor Yellow
         Write-Host $text
         return $true
     }
-    Write-LightLog $text
+    $f = "$LOG_DIR\traffic_light_$(Get-Date -Format 'yyyyMMdd').log"
+    "[$nowS]`n$text`n" | Out-File -Append -Encoding UTF8 $f
     $sent = Send-SlackResult $text
     if (-not $sent) {
-        Write-LightLog "!! 위 보고를 슬랙으로 보내지 못했다."
+        "!! 위 보고를 슬랙으로 보내지 못했다." | Out-File -Append -Encoding UTF8 $f
         Write-Host "!! 슬랙 전송 실패 — 보고는 로그에만 남았다." -ForegroundColor Red
     }
     return $sent
 }
 
 # 판정 불가. 침묵하지 않는다 — 조용히 넘어가면 신호등이 바로 그
-# '안 와서 모르는' 상태가 된다. 보내고 2 로 끝낸다.
+# '안 와서 모르는' 상태가 된다. 보내고 2 로 끝낸다(전송까지 실패해도 2).
 function Exit-Unknown([string]$what, [string]$how) {
-    $msg = ("$($ICON.red) *[OY] 수집 신호등 — 판정 불가*`n$nowS KST`n$RULE`n" +
-            "$($ICON.red) $what`n     ↳ $how")
-    $null = Out-Light $msg
+    $null = Out-Light ("$($ICON.red) *[OY] 수집 신호등 — 판정 불가*`n$nowS KST`n$RULE`n" +
+                       "$($ICON.red) $what`n     ↳ $how")
     exit 2
 }
 
@@ -175,8 +160,11 @@ if ($expected -gt 0 -and $checkRows.Count -lt $expected) {
     Exit-Unknown "점검이 모자라게 들어왔다 — $($checkRows.Count)/$expected 건" `
                  "출력이 잘렸거나 점검이 도중에 끊겼다"
 }
-if (-not ($checkRows[0].PSObject.Properties.Name -contains 'color')) {
-    Exit-Unknown "점검 행에 color 가 없다" "sentinel.py 의 --json 출력 형식이 바뀌었나?"
+# 첫 행만 보면 뒤쪽 한 행이 깨졌을 때 그 행만 조용히 빠진다. 전부 본다.
+$badRow = $checkRows | Where-Object { $ICON.Keys -notcontains "$($_.color)" } | Select-Object -First 1
+if ($badRow) {
+    Exit-Unknown "점검 행의 color 가 'red/yellow/green' 이 아니다 — '$($badRow.color)' ($($badRow.label))" `
+                 "sentinel.py 의 --json 출력 형식이 바뀌었나?"
 }
 
 # ── ② 작업 스케줄러 결과 ────────────────────────────────
@@ -194,138 +182,34 @@ if ($jobs.Count -eq 0) {
                  "이름 규칙(_common.ps1 의 `$OY_TASK_RE)이 바뀌었거나 전부 지워졌다"
 }
 
-# ── ③ 지난 회차와 대조 — '안 돈 회차' 는 결과 코드에 안 남는다 ──────
-$prev = @{}
-$firstRun = $true
-if (Test-Path $STATE_FILE) {
-    try {
-        $saved = Get-Content $STATE_FILE -Raw -Encoding UTF8 | ConvertFrom-Json
-        foreach ($p in $saved.PSObject.Properties) { $prev[$p.Name] = [datetime]$p.Value }
-        $firstRun = $false
-    } catch {
-        # 깨졌으면 이번 회차를 기준으로 다시 만든다. 판정만 한 번 쉰다.
-        $prev = @{}
-    }
-}
-
-# ── ④ 모아서 색을 매긴다 ────────────────────────────────
+# ── ③ 모아서 색을 매긴다 ────────────────────────────────
 $bad = @()   # @{ Color; Head; Hint }
-function Add-Bad([string]$color, [string]$head, [string]$hint) {
-    $script:bad += [PSCustomObject]@{ Color = $color; Head = $head; Hint = $hint }
-}
-
 foreach ($r in $checkRows) {
     if ($r.color -eq 'green') { continue }
-    Add-Bad $r.color "$($r.label) — $($r.note)" $r.hint
+    $bad += [PSCustomObject]@{ Color = $r.color; Head = "$($r.label) — $($r.note)"; Hint = $r.hint }
 }
-
-$JOB_HINT = 'logs\ 의 해당 수집기 로그를 보라. 반복되면 scripts\task_guard.ps1 -Apply'
-foreach ($j in $jobs) {
-    # 한 작업에서 처음 걸린 것 하나만 말한다. 같은 작업으로 줄을 세 개 채우면
-    # 다른 작업이 $MAX_LINES 밖으로 밀린다.
-    if ($j.Class -eq 'disabled') {
-        Add-Bad 'red' "작업 꺼짐 $($j.Name) — 비활성화돼 있다" `
-                '컷오버 뒤 cutover_resume.ps1 을 안 돌렸거나, 손으로 끈 채로 뒀다'
-        continue
-    }
-    if ($j.Class -eq 'failed') {
-        Add-Bad 'red' "작업 실패 $($j.Name) — $($j.When) 결과=$($j.Code)" $JOB_HINT
-        continue
-    }
-    if ($j.Class -eq 'never') {
-        Add-Bad 'yellow' "작업 미실행 $($j.Name) — 한 번도 안 돌았다" `
-                '방금 등록했으면 첫 회차 뒤에 사라진다. 아니면 트리거를 확인하라'
-        continue
-    }
-    if ($j.Class -eq 'killed') {
-        Add-Bad 'yellow' "작업 중단 $($j.Name) — $($j.When) 강제 종료됨(267014)" `
-                '사람이 끊었거나 제한 시간에 걸렸다'
-        continue
-    }
-
-    # 여기서부터는 결과 코드가 멀쩡한 작업이다. 그래도 '안 떴을' 수 있다.
-    if ($j.State -eq 'Running' -and $j.LastRun -and
-        $j.LastRun -lt $now.AddHours(-$STUCK_HOURS)) {
-        Add-Bad 'red' ("작업 멈춤 $($j.Name) — $($j.When) 부터 ${STUCK_HOURS}시간 넘게 실행 중") `
-                '프로세스가 걸렸다. 작업을 끊고 로그에서 마지막 줄을 보라'
-        continue
-    }
-    if (-not $j.NextRun) {
-        # 부팅·로그온으로만 뜨는 작업은 기계가 켜져 있는 동안 예정이 원래 비어
-        # 있다. 그런 작업까지 울리면 매일 거짓 빨강이 하나 붙박이로 생긴다.
-        if ($j.TimeTrig) {
-            Add-Bad 'red' "작업 예정 없음 $($j.Name) — 다음 실행 예정이 비어 있다" `
-                    '시각 트리거가 있는데 예정이 안 잡혔다. 만료됐는지 보라 — 이대로면 영영 안 돈다'
-        }
-        continue
-    }
-    if ($j.NextRun -lt $now.AddMinutes(-$MISSED_GRACE_MIN)) {
-        Add-Bad 'red' ("작업 밀림 $($j.Name) — 예정 $($j.NextRun.ToString('MM-dd HH:mm')) 이 지났는데 안 떴다") `
-                '스케줄러가 다음 회차를 못 잡고 있다'
-        continue
-    }
-    $p = $prev[$j.Name]
-    if ($p -and $p -lt $now.AddMinutes(-$MISSED_GRACE_MIN) -and
-        ((-not $j.LastRun) -or $j.LastRun -lt $p)) {
-        Add-Bad 'red' ("작업 미실행 $($j.Name) — 예정 $($p.ToString('MM-dd HH:mm')) 회차가 안 돌았다") `
-                ("마지막 실행은 $($j.When) 다. 그 시각에 기계가 꺼져 있었는지, " +
-                 '트리거가 바뀌었는지 보라')
-        continue
+foreach ($j in ($jobs | Where-Object { $_.Class -eq 'failed' })) {
+    $bad += [PSCustomObject]@{
+        Color = 'red'
+        Head  = "작업 실패 $($j.Name) — $($j.When) 결과=$($j.Code)"
+        Hint  = 'logs\ 의 해당 수집기 로그를 보라. 반복되면 scripts\task_guard.ps1 -Apply'
     }
 }
 
-# 지난 회차에는 있었는데 이번에 사라진 작업. 지워지거나 이름이 바뀌면
-# '목록에 없으니 정상' 으로 조용해진다 — 그게 제일 안 보이는 고장이다.
-$seen = @{}
-foreach ($j in $jobs) { $seen[$j.Name] = $true }
-$gone = @($prev.Keys | Where-Object { -not $seen[$_] } | Sort-Object)
-if ($gone.Count -gt 0) {
-    # 한 줄에 하나씩 쓰면 이름 규칙이 바뀐 날 28줄이 되고, 진짜 수집 장애가
-    # $MAX_LINES 밖으로 통째로 밀린다. 여럿이면 묶어서 한 줄로 말한다.
-    if ($gone.Count -le 3) {
-        foreach ($name in $gone) {
-            Add-Bad 'red' "작업 사라짐 $name — 스케줄러에서 없어졌다" `
-                    '지워졌거나 이름이 바뀌었다. 이대로면 그 수집기는 영영 안 돈다'
-        }
-    } else {
-        Add-Bad 'red' "작업 사라짐 $($gone.Count)개 — $($gone -join ', ')" `
-                ('한꺼번에 여러 개가 없어졌다. 이름 규칙(_common.ps1 의 `$OY_TASK_RE)이 ' +
-                 '바뀌었는지부터 보라 — 그게 아니면 그 수집기들은 영영 안 돈다')
-    }
-}
-
-# ── ⑤ 이번 회차 상태를 남긴다 ───────────────────────────
-# 판정에 성공한 회차만 적는다. 못 읽은 회차를 기준으로 덮어쓰면 다음 회차의
-# 대조가 의미를 잃는다 (위 Exit-Unknown 은 여기 오기 전에 끝낸다).
-# -DryRun 은 아무것도 바꾸지 않는다. 여기서 상태를 덮어쓰면 '보기만 했는데
-# 다음 회차 판정 기준이 움직이는' 일이 생긴다.
-$state = @{}
-foreach ($j in $jobs) {
-    if ($j.NextRun) { $state[$j.Name] = $j.NextRun.ToString('o') }
-}
-try {
-    if (-not $DryRun) { $state | ConvertTo-Json | Out-File -FilePath $STATE_FILE -Encoding UTF8 }
-} catch {
-    Add-Bad 'yellow' "다음 회차 대조용 상태를 못 적었다 — $_" `
-            "$STATE_FILE 에 쓸 수 있는지 확인하라. 이대로면 '안 돈 회차' 를 못 잡는다"
-}
-
-# ── ⑥ 한 통으로 보낸다 ──────────────────────────────────
 $nRed    = @($bad | Where-Object { $_.Color -eq 'red' }).Count
 $nYellow = @($bad | Where-Object { $_.Color -eq 'yellow' }).Count
 $nCheck  = $checkRows.Count
 $nJob    = $jobs.Count
 
-$note = ''
-if ($firstRun) {
-    $note = "`n_첫 회차라 '예정 회차 미실행' 판정은 다음 회차부터 유효합니다._"
-}
+# 못 보는 자리를 매번 한 줄로 적는다. 적어 두지 않으면 몇 달 뒤에
+# '신호등이 초록이었으니 다 돌았겠지' 로 읽힌다.
+$note = "`n_마지막 실행 결과만 봅니다 — 작업이 예정 시각에 아예 안 뜬 것은 못 잡습니다._"
 
+# ── ④ 한 통으로 보낸다 ──────────────────────────────────
 if ($bad.Count -eq 0) {
     $sent = Out-Light ("$($ICON.green) *[OY] 수집 신호등 — 전부 정상*`n" +
                        "$nowS KST`n" +
-                       "점검 ${nCheck}개 · 작업 ${nJob}개 — 전부 제때 돌았고 받은 양도 기준 위입니다." +
-                       $note)
+                       "점검 ${nCheck}개 · 작업 ${nJob}개 — 전부 기준 안쪽입니다." + $note)
     if (-not $sent) { exit 3 }
     exit 0
 }

@@ -119,14 +119,10 @@ if ($broken) {
 # (실패 1건·exit 1 이어야 할 run 이 실패 없음·exit 0 으로 끝났다).
 $status = @(Get-OyTaskStatus -Tasks $tasks)
 
-# 실패로 알리는 것은 '비정상 종료' 뿐이다. 나머지는 참고로만 적는다.
-#   never/killed — 아직 안 돌았거나 사람이 끊은 것. 매일 울릴 일이 아니다.
-#   disabled     — 컷오버 중에는 전부 Disabled 다. 여기서 울리면 그날 내내 운다.
-# 신호등은 같은 Class 를 더 엄하게 읽는다(🔴/🟡). 판정 근거는 한 벌이고,
-# 그걸 얼마나 급하게 볼지는 보는 쪽이 정한다.
-$failed = @($status | Where-Object { $_.Class -eq 'failed' } | ForEach-Object { $_.Line })
-$noisy  = @($status | Where-Object { $_.Class -in 'expected', 'never', 'killed', 'disabled' } |
-            ForEach-Object { $_.Line })
+# 실패로 알리는 것은 '비정상 종료' 뿐이다. 그 작업에서만 눈감아 주기로 한
+# 코드(상주형 재시작, 자체 보고 1)는 참고로만 적는다.
+$failed = @($status | Where-Object { $_.Class -eq 'failed' }   | ForEach-Object { $_.Line })
+$noisy  = @($status | Where-Object { $_.Class -eq 'expected' } | ForEach-Object { $_.Line })
 
 Write-Line ""
 if ($failed) {
