@@ -463,6 +463,8 @@ sales 대사표에서 복원 직후 `tableowner` 는 `cmslab_peopleit_restore` �
    - 12/12~13 시험 복원이 이사 직후다. 그 전에 PC가 돌아와 있어야 한다.
 4. **앱 계정이 스키마 OWNER 가 아니면 수집기 전부가 기동 단계에서 죽는다.**
    `collector/sephora_collector.py:71` `CREATE SCHEMA`, `db/coupang_schema.py:62` `ALTER TABLE`,
-   `db/amazon_schema.py:65` `CREATE INDEX` — `ALTER`/`CREATE INDEX`는 소유자만 된다.
+   `db/coupang_schema.py:47` `CREATE INDEX` — `ALTER`/`CREATE INDEX`는 소유자만 된다.
+   (`db/amazon_schema.py` 도 같은 예였으나 아마존 수집 제거와 함께 지웠다. 스키마
+   자체는 DB 에 그대로 남아 있으니 소유권 확인 대상에서는 빼지 말 것.)
    `collector/spool.py::flush` 도 `init_db()` 로 DDL을 친다.
 5. **파이프라인 429 타임아웃이 아직 안 고쳐졌다.** 컷오버 직전 결손이 "이관 탓"으로 오인된다.
