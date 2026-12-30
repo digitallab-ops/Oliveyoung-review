@@ -265,8 +265,10 @@ def run(minutes: int = 0, limit: int = 0):
                 print(f"\n  빈 목록 {len(empty_pending)}개 — 이 run 의 다른 상품은 "
                       f"정상 수신했으므로 '리뷰 없음'으로 확정했다.")
             else:
-                print(f"\n  [보류] 빈 목록 {len(empty_pending)}개 — 이 run 은 리뷰를 "
-                      f"한 행도 못 받았다. 소프트 차단일 수 있어 도장을 찍지 않는다.")
+                why = ("이 run 이 차단으로 접혔다" if blocked_abort
+                       else "이 run 은 리뷰를 한 행도 못 받았다 — 소프트 차단일 수 있다")
+                print(f"\n  [보류] 빈 목록 {len(empty_pending)}개 — {why}. "
+                      f"도장을 찍지 않는다. 다음 run 이 다시 본다.")
 
         left = len(targets) - (i + 1) if targets else 0
         print(f"\n=== 완료 - 신규 {total_new:,}개 저장 / 상품 {done}개 처리"
