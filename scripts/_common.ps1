@@ -17,6 +17,10 @@ $env:PYTHONIOENCODING = "utf-8"
 # 2026-11-03 에 FAILED 가 23 건이었는데 기록은 전부 성공이었다.
 $global:OY_FAILED = 0
 
+# 그중 '시간 초과로 끊은' 건수. 자체 보고로 끝내도 되는지 가르는 데 쓴다 —
+# 시간 초과는 모듈이 끝까지 못 간 것이라 실패이지 보고가 아니다.
+$global:OY_TIMEOUT = 0
+
 function Exit-Collector {
     if ($global:OY_FAILED -gt 0) {
         Write-Host "[EXIT] 실패 $($global:OY_FAILED)건 — exit 1"
@@ -105,17 +109,20 @@ $OY_OK_CODES = @(0, 267009, 267011)
 #    눈감아 줄 코드를 못 박는다. 여기 적히지 않은 코드는 전부 실패다.
 #
 #   OY_SlackBot  4294770688(0xFFFD0000) — 상주형 재시작. 늘 나온다.
-#   OY_Sentinel  1 — 점검이 하나라도 걸리면 1 로 끝난다. 그 자체로 이미 슬랙에 보낸다.
-#   OY_TaskGuard 1 — 실패를 찾으면 1 로 끝나므로 다음 run 이 자기를 실패로 읽는다.
-#                    자기 꼬리를 무는 보고는 아무도 안 보게 만든다.
+#   OY_Sentinel  10 — 점검이 걸렸고 그 자체로 이미 슬랙에 보냈다.
+#   OY_TaskGuard 10 — 실패를 찾았고 이미 알렸다. 비0 으로 끝내지 않으면 다음 run 이
+#                     자기를 실패로 읽는다. 자기 꼬리를 무는 보고는 아무도 안 보게 만든다.
 #
-# 신호등(OY_TrafficLight)은 여기 넣지 않는다 — 판정을 마치고 전송까지 됐으면
-# 빨강이어도 0 으로 끝내게 만들어 뒀다. 비0 이면 신호등 자신이 깨진 것이고
-# 그건 울려야 한다 (2=판정 불가, 3=전송 실패).
+# ⚠️ 1 이 아니라 10 이다. powershell.exe 는 스크립트가 처리 못 한 오류로 죽을 때도
+#    1 을 돌려준다 — 파일을 못 찾거나, _common.ps1 이 없거나, throw 가 새거나.
+#    1 을 예외로 두면 '점검이 걸렸다' 와 '감시자가 깨졌다' 가 같은 색이 되고,
+#    감시자가 죽은 날이 초록으로 지나간다. 자체 보고만 제 코드를 쓰게 하고
+#    1 은 실패로 남긴다 (run_sentinel.ps1 / task_guard.ps1 끝부분 참고).
+$OY_SELF_REPORT_CODE = 10
 $OY_EXPECTED_CODES = @{
     'OY_SlackBot'  = @(4294770688)
-    'OY_Sentinel'  = @(1)
-    'OY_TaskGuard' = @(1)
+    'OY_Sentinel'  = @($OY_SELF_REPORT_CODE)
+    'OY_TaskGuard' = @($OY_SELF_REPORT_CODE)
 }
 
 function Get-OyTaskStatus {
@@ -126,6 +133,7 @@ function Get-OyTaskStatus {
       ok        정상(0) · 실행 중(267009) · 아직 한 번도 안 돎(267011)
       expected  그 작업에서만 눈감아 주기로 한 코드 ($OY_EXPECTED_CODES)
       failed    그 외 전부
+      unknown   마지막 실행 결과를 못 읽었다 — 판정 불가 (Code 는 $null)
 
     ⚠️ 보는 것은 '마지막 실행 결과' 하나뿐이다. 작업이 예정 시각에 아예 안 떴으면
        결과 코드는 어제 성공한 0 그대로라 여기서는 안 보인다. 꺼져 있는(Disabled)
@@ -147,6 +155,23 @@ function Get-OyTaskStatus {
 
     foreach ($t in $Tasks) {
         $i = $t | Get-ScheduledTaskInfo -ErrorAction Stop
+
+        # ⚠️ [int64]$null 은 0 이다. 작업 정보가 비어서 오면 그 0 이 '성공' 으로
+        #    읽혀 조용히 초록이 된다 — 못 읽은 것과 성공한 것이 같아진다.
+        #    형 변환 전에 비었는지부터 본다.
+        if ($null -eq $i -or $null -eq $i.LastTaskResult) {
+            $when = '-'
+            if ($i -and $i.LastRunTime) { $when = $i.LastRunTime.ToString('MM-dd HH:mm') }
+            [PSCustomObject]@{
+                Name    = $t.TaskName
+                Code    = $null
+                When    = $when
+                Class   = 'unknown'
+                Line    = ("{0,-24} {1}  결과=(못 읽음)" -f $t.TaskName, $when)
+            }
+            continue
+        }
+
         $code  = [int64]$i.LastTaskResult
         $okForThis = $OY_EXPECTED_CODES[$t.TaskName]
 
@@ -345,6 +370,9 @@ function Invoke-CollectorInner([string]$module, [string]$label, [int]$timeoutMin
     if ($code -ne 0) {
         $global:OY_FAILED++
         if ($timedOut) {
+            # 시간 초과는 '점검 결과를 알렸다' 가 아니다. 모듈이 끝까지 못 갔으므로
+            # 자체 보고 코드로 끝내면 안 된다 (run_sentinel.ps1 이 이 값을 본다).
+            $global:OY_TIMEOUT = [int]$global:OY_TIMEOUT + 1
             Send-Slack "❌❌❌ [OY] $label 시간 초과❌❌❌`n$end`n${timeoutMin}분을 넘겨 강제 종료했다"
             "[$end] FAILED (timeout ${timeoutMin}m)" | Out-File -Append -Encoding UTF8 $logFile
             return

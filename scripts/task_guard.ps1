@@ -121,7 +121,9 @@ $status = @(Get-OyTaskStatus -Tasks $tasks)
 
 # 실패로 알리는 것은 '비정상 종료' 뿐이다. 그 작업에서만 눈감아 주기로 한
 # 코드(상주형 재시작, 자체 보고 1)는 참고로만 적는다.
-$failed = @($status | Where-Object { $_.Class -eq 'failed' }   | ForEach-Object { $_.Line })
+# 못 읽은 작업(unknown)도 실패 쪽에 넣는다. 모르는 것을 조용히 두면 그 작업은
+# 영영 안 보인다.
+$failed = @($status | Where-Object { $_.Class -in 'failed', 'unknown' } | ForEach-Object { $_.Line })
 $noisy  = @($status | Where-Object { $_.Class -eq 'expected' } | ForEach-Object { $_.Line })
 
 Write-Line ""
@@ -161,5 +163,8 @@ if ($Apply -and ($failed -or $broken -or $fixed)) {
     Send-Slack ($msg -join "`n")
 }
 
-if ($failed -or $broken) { exit 1 }
+# 찾아서 알린 것은 '자체 보고' 다. 10 으로 끝내야 다음 run 이 이걸 고장으로
+# 읽지 않는다. 1 은 남겨 둔다 — 이 스크립트가 처리 못 한 오류로 죽으면
+# powershell 이 1 을 돌려주고, 그건 실패로 보여야 한다 (_common.ps1 참고).
+if ($failed -or $broken) { exit $OY_SELF_REPORT_CODE }
 exit 0

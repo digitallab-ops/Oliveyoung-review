@@ -181,6 +181,14 @@ if ($jobs.Count -eq 0) {
     Exit-Unknown "작업 스케줄러에서 우리 작업을 하나도 못 찾았다" `
                  "이름 규칙(_common.ps1 의 `$OY_TASK_RE)이 바뀌었거나 전부 지워졌다"
 }
+# 마지막 실행 결과를 못 읽은 작업이 하나라도 있으면 그 작업은 판정이 안 된다.
+# 나머지만 모아 초록을 보내면 '전부 정상' 이 거짓말이 된다.
+$unknown = @($jobs | Where-Object { $_.Class -eq 'unknown' })
+if ($unknown) {
+    Exit-Unknown ("작업 $($unknown.Count)개의 마지막 실행 결과를 못 읽었다 — " +
+                  "$(($unknown | ForEach-Object { $_.Name }) -join ', ')") `
+                 "작업 스케줄러에서 그 작업의 기록이 비어 있다. 다시 등록해야 할 수 있다"
+}
 
 # ── ③ 모아서 색을 매긴다 ────────────────────────────────
 $bad = @()   # @{ Color; Head; Hint }
