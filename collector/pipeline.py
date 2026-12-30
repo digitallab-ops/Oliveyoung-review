@@ -343,7 +343,9 @@ _LAST_FETCH_BLOCKED = False
 #
 #   sorts          이번에 시도한 정렬 수 (3)
 #   ok_sorts       리뷰 응답다운 리뷰 응답을 한 번이라도 받은 정렬 수
-#                  (200 이기만 한 게 아니라 data.goodsReviewList 가 목록이어야 한다)
+#                  (200 이기만 한 게 아니라 data.goodsReviewList 가 목록이어야 하고,
+#                   빈 목록이면 hasNext 도 false 여야 한다 — 준 건 없는데 더
+#                   있다고 하는 응답은 '리뷰가 없다'는 답이 아니다)
 #   blocked_sorts  첫 페이지부터 429/5xx/무응답/리뷰 아닌 응답이라 '전멸'로 센 정렬 수
 #   cut_sorts      몇 페이지 받다가 오류·빈 페이지로 끊긴 정렬 수 (받다 만 것)
 #   rows_seen      서버가 실제로 돌려준 리뷰 행 수 (기존/신규 안 가린다)
@@ -493,22 +495,36 @@ def fetch_new_review_ids(goods_no: str, existing_ids: set, size: int = 50,
                     cut_sorts += 1
                 break
 
-            # 여기까지 와야 '이 정렬은 서버가 제대로 답해 줬다'다.
-            # 빈 목록이어도 봉투가 멀쩡하면 '리뷰가 없다'는 답으로 친다.
-            ok_sorts.add(sort_type)
             has_next = bool(data.get("hasNext", False))
+
+            if not rows:
+                # 한 응답 안에서 앞뒤가 안 맞는다: 준 건 없는데 '다음이 더
+                # 있다'고 한다. 리뷰가 0개인 상품이라면 더 있을 것도 없다.
+                # 그러니 이건 '리뷰가 없다'는 답이 아니다 — 첫 페이지면 이
+                # 정렬은 아무것도 못 본 것이고, 뒤 페이지면 받다 만 것이다.
+                if has_next:
+                    print(f"    빈 목록인데 hasNext=true 다 ({sort_type} p{page}) -스킵")
+                    if page == 0:
+                        blocked_sorts += 1
+                    else:
+                        cut_sorts += 1
+                elif page > 0:
+                    # 앞 페이지가 hasNext=true 라고 해서 넘어온 자리인데 빈 페이지다.
+                    # 더 있다던 것이 안 왔다 — 이 정렬을 끝까지 본 게 아니다.
+                    print(f"    더 있다더니 빈 페이지다 ({sort_type} p{page}) -스킵")
+                    cut_sorts += 1
+                else:
+                    # 첫 페이지가 비었고, 더 있다고도 안 한다. 앞뒤가 맞는
+                    # '이 상품은 리뷰가 없다'는 답이다.
+                    ok_sorts.add(sort_type)
+                break
+
+            # 여기까지 와야 '이 정렬은 서버가 제대로 답해 줬다'다.
+            ok_sorts.add(sort_type)
 
             # 신규든 기존이든, 서버가 리뷰를 '주기는 했는가'. 호출하는 쪽이
             # 쓰는 신호다.
             rows_seen += len(rows)
-
-            if not rows:
-                # 앞 페이지가 hasNext=true 라고 해서 넘어온 자리인데 빈 페이지다.
-                # 더 있다던 것이 안 왔다 — 이 정렬을 끝까지 본 게 아니다.
-                if page > 0:
-                    print(f"    더 있다더니 빈 페이지다 ({sort_type} p{page}) -스킵")
-                    cut_sorts += 1
-                break
 
             for r in rows:
                 rid = r["reviewId"]

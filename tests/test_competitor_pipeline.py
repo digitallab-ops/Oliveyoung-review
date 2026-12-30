@@ -37,6 +37,9 @@ class FakeCursor:
     def execute(self, sql, params=None):
         if "UPDATE products SET reviews_fetched_at" in sql:
             self.conn.stamped.append(params[0])
+        elif "SELECT goods_no FROM reviews" in sql:
+            # _site_serves_reviews 가 고를 '대조 상품' 후보
+            self._rows = [{"goods_no": g} for g in self.conn.probe_candidates]
         else:
             self._rows = list(self.conn.targets)
 
@@ -48,11 +51,12 @@ class FakeCursor:
 
 
 class FakeConn:
-    def __init__(self, targets):
+    def __init__(self, targets, probe_candidates=("PROBE",)):
         self.targets = targets
         self.stamped = []
         self.autocommit = False
         self.closed = False
+        self.probe_candidates = list(probe_candidates)
 
     def cursor(self, *a, **kw):
         return FakeCursor(self)
@@ -106,19 +110,27 @@ OUTCOMES = {
 }
 
 
-def _install(targets, script, clock=None, detail=True):
+def _install(targets, script, clock=None, detail=True,
+             probe="ok_new", probe_candidates=("PROBE",)):
     """가짜 부품을 끼우고 (conn, clock) 을 돌려준다.
 
     script: 상품 순서대로의 OUTCOMES 키 목록.
     detail: False 면 리뷰 상세 요청이 전부 실패한다.
+    probe: 대조 상품(_site_serves_reviews) 이 받을 응답의 OUTCOMES 키.
+    probe_candidates: 대조로 쓸 상품 목록. 비우면 '물어볼 상품이 없다'.
     """
     clock = clock or FakeClock()
-    conn = FakeConn(targets)
+    conn = FakeConn(targets, probe_candidates)
     seq = iter(script)
     next_id = [900000]
+    conn.probed = []
 
     def fake_fetch(goods_no, existing_ids, size=50, max_ids=None):
-        o = OUTCOMES[next(seq)]
+        if goods_no in conn.probe_candidates:
+            conn.probed.append(goods_no)
+            o = OUTCOMES[probe]
+        else:
+            o = OUTCOMES[next(seq)]
         clock.advance(o["secs"])
         P._LAST_FETCH_BLOCKED = (o["blocked"] == 3)
         P._LAST_FETCH_STATUS = {
@@ -142,7 +154,10 @@ def _install(targets, script, clock=None, detail=True):
     CP.fetch_review_detail = (lambda rid: {"review_id": rid}) if detail else (lambda rid: None)
     CP.revalidate_vercel = lambda *a, **kw: None
     CP.time = clock
-    CP.random = type("R", (), {"uniform": staticmethod(lambda a, b: 0.0)})()
+    CP.random = type("R", (), {
+        "uniform": staticmethod(lambda a, b: 0.0),
+        "choice": staticmethod(lambda xs: xs[0]),
+    })()
     P.set_min_interval = lambda *a, **kw: None
     return conn, clock
 
@@ -154,9 +169,11 @@ def _targets(n, have=0, haves=None):
             for i in range(n)]
 
 
-def _run(script, n=None, minutes=0, limit=0, have=0, haves=None, detail=True):
+def _run(script, n=None, minutes=0, limit=0, have=0, haves=None, detail=True,
+         probe="ok_new", probe_candidates=("PROBE",)):
     n = n if n is not None else len(script)
-    conn, clock = _install(_targets(n, have, haves), script, detail=detail)
+    conn, clock = _install(_targets(n, have, haves), script, detail=detail,
+                           probe=probe, probe_candidates=probe_candidates)
     code = CP.run(minutes=minutes, limit=limit)
     return code, conn
 
@@ -318,6 +335,91 @@ def test_blocked_products_are_never_stamped():
     assert conn.stamped == [], conn.stamped
 
 
+# ------------------------------------------------------- (3) 빈 목록 대조 확인
+
+def test_empty_products_are_stamped_after_the_probe_answers():
+    """리뷰가 정말 0개인 상품만 본 run.
+
+    대조 상품이 리뷰를 정상으로 돌려주면 빈 목록은 진짜 답이다. 찍고 넘어간다.
+    찍지 않으면 대상 정렬이 '적게 가진 것부터'라 매 run 마다 같은 자리를
+    다시 훑고 뒤 상품 차례가 오지 않는다.
+    """
+    code, conn = _run(["really_empty"] * 3, n=3, probe="ok_new")
+    assert code == 0, code
+    assert conn.stamped == ["A0000", "A0001", "A0002"], conn.stamped
+    assert conn.probed == ["PROBE"], conn.probed      # run 당 한 번만 묻는다
+
+
+def test_empty_everywhere_with_empty_probe_is_a_soft_block():
+    """전 상품이 200 + 봉투 멀쩡한 빈 목록. 리뷰를 수백 건 가진 대조 상품까지
+    빈 목록으로 온다 — 상품이 그런 게 아니라 사이트가 그런 것이다.
+
+    고치기 전에는 보유 0개 상품마다 도장이 찍히고 exit 0 으로 끝나,
+    슬랙에 "OK 완료 | 신규 0개" 가 가고 그 상품들이 14일 동안 빠졌다.
+    """
+    code, conn = _run(["really_empty"] * 4, n=4, probe="really_empty")
+    assert code == CP.EXIT_BLOCKED, code
+    assert conn.stamped == [], conn.stamped
+
+
+def test_soft_block_cut_by_deadline_is_still_caught():
+    """시간 상한으로 먼저 접힌 run 도 같다. 접혔다고 판정을 건너뛰지 않는다."""
+    code, conn = _run(["really_empty"] * 8, n=8, minutes=1, probe="really_empty")
+    assert code == CP.EXIT_BLOCKED, code
+    assert conn.stamped == [], conn.stamped
+
+
+def test_empty_products_stamped_even_when_run_ran_out_of_time():
+    """시간이 모자라 접힌 run 이어도, 사이트가 정상이면 본 만큼은 확정한다."""
+    code, conn = _run(["really_empty"] * 8, n=8, minutes=1, probe="ok_new")
+    assert code == 0, code
+    assert conn.stamped, conn.stamped
+
+
+def test_pending_is_dropped_when_the_run_ends_blocked():
+    """앞에서 빈 목록을 보고 뒤에서 429 로 접힌 run.
+
+    앞쪽이 정상으로 보였다는 사실만으로는 부족하다 — 빈 목록을 본 그 시점이
+    이미 막히기 시작한 때였을 수 있다. 대조도 묻지 않고 그대로 버린다.
+    """
+    code, conn = _run(["really_empty", "really_empty"] + ["hard_block"] * 3, n=5)
+    assert code == CP.EXIT_BLOCKED, code
+    assert conn.stamped == [], conn.stamped
+    assert conn.probed == [], conn.probed
+
+
+def test_pending_is_dropped_when_every_detail_request_failed():
+    """상세 엔드포인트가 막힌 run 도 차단이다. 미뤄 둔 판정을 확정하지 않는다."""
+    code, conn = _run(["really_empty", "ok_new"], n=2, detail=False)
+    assert code == CP.EXIT_BLOCKED, code
+    assert conn.stamped == [], conn.stamped
+    assert conn.probed == [], conn.probed
+
+
+def test_probe_is_skipped_when_nothing_was_pending():
+    """빈 목록이 없었으면 대조 요청도 보내지 않는다. 공짜가 아니다."""
+    code, conn = _run(["no_new", "ok_new"], n=2)
+    assert code == 0, code
+    assert conn.probed == [], conn.probed
+
+
+def test_without_a_probe_product_nothing_is_stamped():
+    """대조할 상품이 없다(리뷰가 한 건도 없는 DB). 확인 못 했으니 안 찍는다.
+    다만 차단이라는 증거도 없으므로 실패로 보지는 않는다."""
+    code, conn = _run(["really_empty"] * 2, n=2, probe_candidates=())
+    assert code == 0, code
+    assert conn.stamped == [], conn.stamped
+
+
+def test_held_reviews_contradicting_empty_needs_no_probe():
+    """보유분이 있는데 사이트가 리뷰 0개라고 한다. 그 상품 응답만으로 결론이
+    나므로 대조까지 가지 않는다."""
+    code, conn = _run(["really_empty"], n=1, haves=[40])
+    assert code == CP.EXIT_BLOCKED, code
+    assert conn.stamped == [], conn.stamped
+    assert conn.probed == [], conn.probed
+
+
 # ------------------------------------------- fetch_new_review_ids 의 봉투 검사
 
 class FakeRes:
@@ -445,6 +547,39 @@ def test_status_no_new_but_rows_came():
     assert ids == []
     assert P._LAST_FETCH_STATUS["rows_seen"] == 3   # 행은 왔다
     assert P._LAST_FETCH_STATUS["blocked_sorts"] == 0
+
+
+def test_status_empty_first_page_with_has_next_is_not_an_answer():
+    """준 건 없는데 '다음이 더 있다'고 한다. 리뷰가 0개라면 더 있을 것도 없다.
+
+    고치기 전에는 이 응답이 ok_sorts 로 세어져 '이 상품은 리뷰가 없다'가 됐고,
+    competitor_pipeline 이 보유 0개 상품에 도장을 찍었다.
+    """
+    _fetch_with([FakeRes(200, [], has_next=True)] * 3)
+    assert P._LAST_FETCH_BLOCKED is True
+    assert P._LAST_FETCH_STATUS == {"sorts": 3, "ok_sorts": 0, "blocked_sorts": 3,
+                                    "cut_sorts": 0, "rows_seen": 0}
+
+
+def test_status_one_sort_empty_with_has_next_is_not_confirmed():
+    """한 정렬만 그렇게 와도 '다 봤다'가 아니다 — 확정 판정에서 걸린다."""
+    _fetch_with([FakeRes(200, [], has_next=True),
+                 FakeRes(200, ROWS), FakeRes(200, ROWS)])
+    assert P._LAST_FETCH_STATUS["ok_sorts"] == 2
+    assert P._LAST_FETCH_STATUS["blocked_sorts"] == 1
+    assert CP._fetch_was_confirmed(P._LAST_FETCH_STATUS) is False
+
+
+def test_status_empty_with_has_next_mid_pagination_is_cut():
+    """2페이지가 비어서 왔는데 또 '더 있다'고 한다. 받다 만 것으로 센다."""
+    ids = _fetch_with([FakeRes(200, [{"reviewId": 1}], has_next=True),
+                       FakeRes(200, [], has_next=True),
+                       FakeRes(200, ROWS),
+                       FakeRes(200, ROWS)])
+    assert P._LAST_FETCH_BLOCKED is False
+    assert P._LAST_FETCH_STATUS["cut_sorts"] == 1
+    assert P._LAST_FETCH_STATUS["blocked_sorts"] == 0
+    assert sorted(ids) == [1, 2]
 
 
 if __name__ == "__main__":

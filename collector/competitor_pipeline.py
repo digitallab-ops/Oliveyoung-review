@@ -135,6 +135,49 @@ def _fetch_was_confirmed(status) -> bool:
             and status["ok_sorts"] == status["sorts"])
 
 
+# 사이트가 지금 리뷰를 주는지 물어볼 '대조 상품'을 몇 개 중에서 고를 것인가.
+# 하나로 고정하면 하필 그 상품이 사이트에서 내려갔을 때 모든 run 이 영영
+# 차단으로 보인다.
+PROBE_CANDIDATES = 5
+
+
+def _site_serves_reviews(conn, existing_ids):
+    """지금 리뷰 목록 API 가 리뷰를 돌려주기는 하는가. 못 물어보면 None.
+
+    '보유 0개 + 3개 정렬 전부 봉투 멀쩡한 빈 목록'은 두 가지가 똑같이 생겼다.
+    사이트에 리뷰가 정말 없는 상품이거나, 전 상품에 빈 목록을 주는 차단이거나.
+    그 상품의 응답만으로는 가를 수 없다.
+
+    같은 run 의 다른 상품을 근거로 삼는 것도 틀렸다. 그 상품을 본 시각과
+    빈 목록을 본 시각이 다르고, 리뷰가 정말 0개인 상품만 들어 있는 run 은
+    근거가 영영 안 생겨 그 상품들을 매 run 마다 다시 훑게 된다.
+
+    그래서 답을 아는 상품에 직접 물어본다. 우리가 리뷰를 수백 건 가진 상품은
+    사이트에도 리뷰가 있다 — 그 리뷰를 바로 이 엔드포인트에서 받았다.
+    그런 상품까지 빈 목록으로 오면 빈 목록은 답이 아니라 차단이다.
+
+    cursor 요청 3번(정렬당 1페이지)이면 끝난다. run 당 한 번만 부른다.
+    """
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT goods_no FROM reviews
+            GROUP BY goods_no
+            ORDER BY count(*) DESC, goods_no
+            LIMIT %(n)s
+            """,
+            {"n": PROBE_CANDIDATES},
+        )
+        candidates = [r["goods_no"] for r in cur.fetchall()]
+    if not candidates:
+        return None
+
+    goods_no = random.choice(candidates)
+    print(f"\n  대조 상품 {goods_no} 에 물어본다 — 사이트가 리뷰를 주고 있는가?")
+    fetch_new_review_ids(goods_no, existing_ids, max_ids=1)
+    return P._LAST_FETCH_STATUS["rows_seen"] > 0
+
+
 def run(minutes: int = 0, limit: int = 0):
     print(f"=== 경쟁사 리뷰 수집 시작 ({datetime.now().strftime('%Y-%m-%d %H:%M')}) ===\n")
     P.set_min_interval(MIN_INTERVAL_COMPETITOR)
@@ -167,6 +210,7 @@ def run(minutes: int = 0, limit: int = 0):
         confirmed = 0      # 그중 3개 정렬이 전부 리뷰 응답을 준 상품 수
         detail_tried = 0   # 리뷰 상세를 받아 보려 한 횟수
         detail_ok = 0      # 그중 실제로 받아온 횟수
+        empty_pending = []  # 빈 목록으로 와서 판정을 run 끝으로 미룬 상품
 
         for i, product in enumerate(targets):
             goods_no = product["goods_no"]
@@ -231,14 +275,19 @@ def run(minutes: int = 0, limit: int = 0):
                 elif status["rows_seen"] == 0:
                     # 3개 정렬이 전부 '리뷰 응답다운 응답'으로 빈 목록을 줬고,
                     # 우리도 이 상품 리뷰를 가진 적이 없다. 사이트에 리뷰가
-                    # 없는 것이다. 찍어 두지 않으면 매 run 마다 다시 훑는데,
-                    # 대상이 '적게 가진 것부터'라 이런 상품이 늘 맨 앞에 와서
-                    # 뒤 상품 차례가 오지 않는다.
+                    # 없는 상품으로 보이지만, 전 상품에 빈 목록을 주는 차단도
+                    # 똑같이 생겼다 — 이 응답만으로는 못 가른다.
                     #
-                    # 차단 페이지·오류 JSON 은 여기까지 오지 못한다.
-                    # fetch_new_review_ids 가 봉투를 확인해 차단으로 센다.
-                    print(f"  ({i+1}/{len(targets)}) {name} — 사이트에도 리뷰가 없다")
-                    _stamp(conn, goods_no)
+                    # 찍어 두지 않으면 매 run 마다 다시 훑는다. 대상이 '적게
+                    # 가진 것부터'라 이런 상품이 늘 맨 앞에 와서 뒤 상품
+                    # 차례가 오지 않는다. 그렇다고 그냥 찍으면 차단당한 run 이
+                    # 보유 0개 상품을 14일 동안 안 보게 만든다.
+                    #
+                    # 그래서 판정만 run 끝으로 미룬다. 거기서 답을 아는 대조
+                    # 상품에 물어보고 확정한다(_site_serves_reviews).
+                    print(f"  ({i+1}/{len(targets)}) {name} — 리뷰 목록이 "
+                          f"비어서 왔다 · 판정 보류")
+                    empty_pending.append(goods_no)
                 else:
                     # 행은 왔는데 전부 이미 가진 리뷰다. 사이트에 더 이상
                     # 새 리뷰가 없다 — 목표에 못 닿아도 여기까지가 전부다.
@@ -272,6 +321,34 @@ def run(minutes: int = 0, limit: int = 0):
             done += 1
             time.sleep(random.uniform(2.0, 3.5))
 
+        # 이 run 이 차단으로 끝났다는 걸 이미 아는 경우. 미뤄 둔 빈 목록은
+        # 그대로 버린다 — 앞쪽이 정상이었더라도, 빈 목록을 본 그 시점이 이미
+        # 막히기 시작한 때였을 수 있다. 도장을 하루 늦게 찍는 쪽이, 보유
+        # 0개인 상품을 14일 동안 안 보는 쪽보다 싸다. 다음 run 이 다시 본다.
+        run_blocked = blocked_abort or bool(detail_tried and detail_ok == 0)
+
+        # 미뤄 둔 판정을 여기서 확정한다. 시간·한도로 접힌 run 도 여기를 지난다.
+        soft_blocked = False
+        if empty_pending and run_blocked:
+            print(f"\n  [보류] 빈 목록 {len(empty_pending)}개 — 이 run 이 차단으로 "
+                  f"끝났다. 도장을 찍지 않는다. 다음 run 이 다시 본다.")
+        elif empty_pending:
+            serving = _site_serves_reviews(conn, existing_ids)
+            if serving:
+                for gn in empty_pending:
+                    _stamp(conn, gn)
+                print(f"  대조 상품은 리뷰를 정상으로 돌려줬다 — 빈 목록 "
+                      f"{len(empty_pending)}개를 '사이트에도 리뷰가 없다'로 확정했다.")
+            elif serving is None:
+                print(f"  [보류] 빈 목록 {len(empty_pending)}개 — 대조할 상품이 "
+                      f"없어 확인하지 못했다. 다음 run 이 다시 본다.")
+            else:
+                # 리뷰를 수백 건 가진 상품까지 빈 목록이다. 이 run 이 받은
+                # 빈 목록은 '리뷰가 없다'는 답이 아니라 차단이었다.
+                soft_blocked = True
+                print(f"  [보류] 빈 목록 {len(empty_pending)}개 — 대조 상품까지 "
+                      f"빈 목록으로 왔다. 도장을 찍지 않는다.")
+
         left = len(targets) - (i + 1) if targets else 0
         print(f"\n=== 완료 - 신규 {total_new:,}개 저장 / 상품 {done}개 처리"
               f"{f' / 남은 상품 {left}개' if left > 0 else ''} ===")
@@ -291,6 +368,14 @@ def run(minutes: int = 0, limit: int = 0):
         if detail_tried and detail_ok == 0:
             print(f"\n❌ [실패] 리뷰 상세 {detail_tried}건을 요청해 한 건도 "
                   f"받지 못했다 — 상세 엔드포인트가 막혀 있다.")
+            return EXIT_BLOCKED
+
+        # 전 상품이 200 + 봉투 멀쩡한 빈 목록으로 왔고, 답을 아는 대조
+        # 상품까지 그랬다. 중단 판정(3연속 전멸)에는 아예 안 걸리므로 여기서만
+        # 잡힌다 — 안 잡으면 "OK 완료 | 신규 0개" 가 슬랙에 간다.
+        if soft_blocked:
+            print(f"\n❌ [실패] 리뷰 목록이 빈 채로 돌아온다 — 응답은 200 이지만 "
+                  f"소프트 차단이다 (빈 목록 {len(empty_pending)}개).")
             return EXIT_BLOCKED
 
         # 시간·한도로 접은 run 도 마찬가지다. 손댄 상품에서 쓸 만한 응답을
