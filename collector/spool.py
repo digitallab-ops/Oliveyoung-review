@@ -88,25 +88,35 @@ def collect_rankings() -> tuple[int, int]:
 def collect_promos() -> int:
     from collector.promo_collector import (
         OLIVEPICK_CAT, OLIVEPICK_CAT_MONTH, HOTDEAL_CONDITIONS, make_session,
-        fetch_olivepick_catno, fetch_olivepick, fetch_all_hotdeal,
-        fetch_brand_events, FetchError)
+        fetch_event_list, parse_olivepick_catno, parse_brand_events,
+        fetch_olivepick, fetch_all_hotdeal)
 
     today = date.today()
     today_str = today.strftime("%Y%m%d")
     s = make_session()
     done = 0
 
+    # 올영픽 dispCatNo 와 셀퓨전씨 이벤트는 같은 페이지(getEventList.do)에서
+    # 나온다. 따로 두 번 받으면 막히는 날 같은 엔드포인트를 두 번 때린다.
+    # promo_collector.run() 과 같은 방식으로 한 번만 받아 나눠 쓴다.
+    #
+    # 어떻게 실패하든 여기서 멈추지 않는다. 같은 달이면 폴백 dispCatNo 로
+    # 올영픽을 받아 둘 수 있다 — 망이 한 번 흔들렸다고 그 시각을 통째로
+    # 날리면 안 된다. 순위·프로모션은 지나가면 영영 못 되찾는다.
+    # 좁게(FetchError 만) 잡으면 타임아웃·ConnectionError 에 폴백까지 같이
+    # 날아간다. 예전 fetch_olivepick_catno 는 안에서 그걸 삼키고 None 을
+    # 돌려줬으므로, 여기서 넓게 잡아야 그때와 같은 동작이 된다.
+    evt_soup = None
+    try:
+        evt_soup = fetch_event_list(s)
+    except Exception as e:
+        print(f"  이벤트 목록 조회 실패: {str(e).splitlines()[0][:60]}", flush=True)
+
     # 여기 보관한 건 나중에 flush 가 그대로 DB 에 넣는다. 받다 만 것·믿을 수
     # 없는 것은 아예 보관하지 않는다 — 파일 이름이 날짜+유형이라 나중 실행이
     # 앞선 완전한 파일을 덮어쓰고, 그게 그대로 그날 스냅샷이 된다.
     try:
-        try:
-            catno = fetch_olivepick_catno(s)
-        except FetchError as e:
-            # 자동 탐색이 막혀도 폴백 판단까지 같이 날리지 않는다. 같은 달이면
-            # 폴백은 여전히 이번 달 기획전이라 받아 둘 값이 있다.
-            print(f"  올영픽 자동 탐색 실패: {str(e).splitlines()[0][:60]}", flush=True)
-            catno = None
+        catno = parse_olivepick_catno(evt_soup) if evt_soup is not None else None
         if not catno:
             # promo_collector 와 같은 기준이다. 달이 바뀌면 폴백은 지난달
             # 기획전이라, 그걸 보관해 두면 flush 가 지난달 올영픽을 오늘
@@ -147,16 +157,21 @@ def collect_promos() -> int:
             done += 1
             print(f"  {label} {len(items)}개", flush=True)
 
-    # 브랜드관 이벤트는 그 날짜에만 보이므로 같이 받아 둔다
-    try:
-        evts = fetch_brand_events(s)
-        if evts:
-            _write("promos", f"{today}_brandevents", {
-                "ptype": "brand_events", "today": str(today), "items": evts})
-            done += 1
-            print(f"  브랜드 이벤트 {len(evts)}개", flush=True)
-    except Exception as e:
-        print(f"  브랜드 이벤트 실패: {str(e).splitlines()[0][:60]}", flush=True)
+    # 브랜드관 이벤트는 그 날짜에만 보이므로 같이 받아 둔다.
+    # 위에서 받아 둔 이벤트 목록을 그대로 쓴다 — 다시 받지 않는다.
+    if evt_soup is None:
+        # '이벤트 없음' 으로 넘어가면 안 된다. 못 본 것과 없는 것은 다르다.
+        print("  브랜드 이벤트 건너뜀 — 이벤트 목록을 못 받았다", flush=True)
+    else:
+        try:
+            evts = parse_brand_events(evt_soup)
+            if evts:
+                _write("promos", f"{today}_brandevents", {
+                    "ptype": "brand_events", "today": str(today), "items": evts})
+                done += 1
+                print(f"  브랜드 이벤트 {len(evts)}개", flush=True)
+        except Exception as e:
+            print(f"  브랜드 이벤트 실패: {str(e).splitlines()[0][:60]}", flush=True)
     return done
 
 

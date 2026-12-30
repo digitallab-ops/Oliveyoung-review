@@ -278,7 +278,12 @@ def fetch_event_list(session):
 
 
 def parse_olivepick_catno(soup) -> str | None:
-    """이벤트 목록에서 올영픽 dispCatNo 를 찾는다. 못 찾으면 None."""
+    """이벤트 목록에서 올영픽 dispCatNo 를 찾는다. 못 찾으면 None.
+
+    None 은 '이벤트 목록에 올영픽이 없더라' 는 뜻이다. 막힌 것은 여기 오지
+    않는다 — fetch_event_list 가 Blocked 로 먼저 올린다. 둘을 섞으면 호출하는
+    쪽이 막힌 날에도 폴백으로 조용히 내려간다.
+    """
     for li in soup.find_all('li'):
         evtNm_el = li.find('input', {'name': 'evtNm'})
         if not evtNm_el:
@@ -293,7 +298,12 @@ def parse_olivepick_catno(soup) -> str | None:
 
 
 def parse_brand_events(soup) -> list[dict]:
-    """이벤트 목록에서 셀퓨전씨 관련 이벤트를 추린다."""
+    """이벤트 목록에서 셀퓨전씨 관련 이벤트를 추린다.
+
+    빈 리스트는 '이벤트가 없다' 는 뜻이다. 막힌 날을 [] 로 돌려주면 '셀퓨전씨
+    이벤트 없음' 과 로그가 똑같아져, 진짜 이벤트가 열린 날을 통째로 놓치고도
+    아무도 모른다 — 그래서 막힌 건 여기까지 오지 않는다.
+    """
     results = []
     for li in soup.find_all('li'):
         evtNm_el = li.find('input', {'name': 'evtNm'})
@@ -315,27 +325,6 @@ def parse_brand_events(soup) -> list[dict]:
                 'period': date_txt,
             })
     return results
-
-
-def fetch_olivepick_catno(session, soup=None) -> str | None:
-    """이벤트 목록에서 올영픽 dispCatNo 동적 탐색.
-
-    None 은 '이벤트 목록에 올영픽이 없더라' 는 뜻이어야 한다. 막힌 것까지
-    None 으로 돌려주면 호출하는 쪽이 폴백으로 조용히 내려간다 — 폴백이
-    만료된 달이면 올영픽을 통째로 건너뛰고, 그게 다음 지문이면 받을 수
-    있었던 날에도 똑같이 일어난다. 막혔으면 Blocked 를 올린다.
-    """
-    return parse_olivepick_catno(fetch_event_list(session) if soup is None else soup)
-
-
-def fetch_brand_events(session, soup=None) -> list[dict]:
-    """이벤트 목록에서 셀퓨전씨 관련 이벤트 탐색.
-
-    빈 리스트는 '이벤트가 없다' 는 뜻이어야 한다. 막힌 걸 [] 로 돌려주면
-    '셀퓨전씨 이벤트 없음' 과 로그가 똑같아서, 진짜 이벤트가 열린 날을
-    통째로 놓치고도 아무도 모른다.
-    """
-    return parse_brand_events(fetch_event_list(session) if soup is None else soup)
 
 
 def parse_prd_info(html: str) -> list[dict]:
