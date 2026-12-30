@@ -51,6 +51,61 @@ function Send-Slack([string]$text) {
     } catch {}
 }
 
+# ── 작업 스케줄러 상태 ──────────────────────────────────
+# task_guard.ps1(00:20)과 신호등(run_traffic_light.ps1)이 둘 다 이걸 쓴다.
+# '어떤 코드가 실패인가' 목록이 두 벌이 되면 반드시 어긋난다 — 한쪽에서
+# '상주형이라 정상'으로 빼 둔 코드를 다른 쪽이 매일 실패로 울리는 식으로.
+# 단일 출처는 여기다.
+
+# 우리 작업만 본다. loki_project\cmslab_rival 쪽 CmsLab_*/CMSLab_* 는 남의 것이다.
+$OY_TASK_RE = '^(OY_|CP_|Naver_)'
+
+# 실패로 치지 않는 결과 코드.
+#   0        성공
+#   267009   실행 중            (0x00041301)
+#   267011   아직 실행된 적 없음 (0x00041303)
+#   267014   사용자가 종료함     (0x00041306)
+$OY_OK_CODES = @(0, 267009, 267011, 267014)
+
+# 4294770688 (0xFFFD0000) 는 상주형(OY_SlackBot 등)에서 늘 나온다.
+# 이걸 실패로 치면 매번 울려서 아무도 안 본다. 따로 적어만 둔다.
+$OY_NOISY_CODES = @(4294770688)
+
+# 비0 이 '고장' 이 아니라 '점검 결과를 알렸다' 는 뜻인 작업들.
+#   OY_Sentinel  — 점검이 하나라도 걸리면 1 로 끝난다. 그 자체로 이미 슬랙에 보낸다.
+#   OY_TaskGuard — 실패를 찾으면 1 로 끝나므로 다음 run 이 자기를 실패로 읽는다.
+#                  자기 꼬리를 무는 보고는 아무도 안 보게 만든다.
+# 신호등(OY_TrafficLight)은 여기 넣지 않는다 — 빨강을 찾아도 0 으로 끝내게
+# 만들어 뒀으므로, 비0 이면 신호등 자신이 깨진 것이고 그건 울려야 한다.
+$OY_SELF_REPORTING = @('OY_Sentinel', 'OY_TaskGuard')
+
+function Get-OyTaskStatus {
+    <#
+    등록된 우리 작업의 마지막 실행 결과.
+    Class: ok / failed / noisy(상주형) / selfreport(스스로 알리는 작업)
+    #>
+    $tasks = @(Get-ScheduledTask -ErrorAction SilentlyContinue |
+               Where-Object { $_.TaskName -match $OY_TASK_RE -and $_.TaskName -notlike 'CmsLab_*' })
+    foreach ($t in $tasks) {
+        $i = $t | Get-ScheduledTaskInfo
+        $code = [int64]$i.LastTaskResult
+        if ($OY_OK_CODES -contains $code)             { $class = 'ok' }
+        elseif ($OY_NOISY_CODES -contains $code)      { $class = 'noisy' }
+        elseif ($OY_SELF_REPORTING -contains $t.TaskName) { $class = 'selfreport' }
+        else                                          { $class = 'failed' }
+
+        $when = if ($i.LastRunTime) { $i.LastRunTime.ToString('MM-dd HH:mm') } else { '-' }
+        [PSCustomObject]@{
+            Name    = $t.TaskName
+            Code    = $code
+            LastRun = $i.LastRunTime
+            When    = $when
+            Class   = $class
+            Line    = ("{0,-24} {1}  결과={2}" -f $t.TaskName, $when, $code)
+        }
+    }
+}
+
 function Get-Summary([string[]]$lines) {
     $result = $lines | Where-Object {
         $_ -match '자사 상품|자사 미입점|자사 입점|총\s+\d+|신규\s*\d+|완료 -|스냅샷|기존\s+\d+|경쟁사 시딩'

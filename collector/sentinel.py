@@ -8,6 +8,10 @@
     python -m collector.sentinel              # 전체 점검
     python -m collector.sentinel olivepick    # 특정 단계만
     python -m collector.sentinel --quiet      # 실패 시에만 Slack 발송
+    python -m collector.sentinel --json       # 판정 결과만 JSON 으로 (슬랙 발송 없음)
+
+--json 은 신호등(scripts/run_traffic_light.ps1)이 읽는다. 신호등은 점검을
+새로 하지 않는다 — 판정 기준은 아래 CHECKS 한 벌뿐이다.
 
 수집기 안에서:
     from collector.sentinel import verify
@@ -463,6 +467,56 @@ CHECKS: list[Check] = [
 ]
 
 
+# ── 신호등 등급 ──────────────────────────────────────────
+#
+# 왜 빨강과 노랑을 나누나 — 수집이 멈춘 날의 데이터는 영영 안 돌아온다.
+# 지나간 시각의 랭킹은 소급 수집이 안 되고, 그날 올라온 리뷰도 뒤늦게는
+# 다 못 받는다. 반대로 가공(이벤트 감지·AI 브리핑·분류·자사 완전성)은
+# 멈춰도 다시 돌리면 그대로 복구된다. 둘을 같은 색으로 울리면 복구되는
+# 쪽이 복구 안 되는 쪽을 묻어버린다.
+RED, YELLOW, GREEN = 'red', 'yellow', 'green'
+
+# 멈추면 영구 결손인 단계. 나머지(event·ours·ai·taxonomy)는 다시 돌리면 된다.
+COLLECT_STAGES = {'rank', 'olivepick', 'review', 'price', 'coupang', 'naver'}
+
+# 같은 rank 단계지만 '수집이 깨졌다'가 아니라 '우리 상품이 밀렸다'를 보는 점검.
+# 이쪽이 걸렸을 때 파이프라인은 멀쩡하다. 빨강으로 올리면 진짜 수집 장애가
+# 그 밑에 묻힌다 — 이 신호등은 수집기 상태를 보자고 만든 것이다.
+SIGNAL_CHECKS = {'자사 랭킹 이탈', '자사 순위 급락'}
+
+# 아직 기준을 넘지는 않았지만 바싹 붙은 것. threshold 는 '정상치의 절반'
+# 수준으로 잡혀 있어서(위 주석), 거기서 20% 안으로 들어왔다는 건 평소의
+# 6할이 이미 빠졌다는 뜻이다. 내일 빨개질 것을 오늘 노랑으로 보여 준다.
+# 통과는 통과다 — 이 노랑은 신호등에만 쓰고, 파수꾼 경보는 울리지 않는다.
+NEAR_MARGIN = 0.2
+
+
+def _num(value: float):
+    return int(value) if float(value) == int(value) else value
+
+
+def _grade(c: Check, value: float) -> tuple[str, str]:
+    """(색, 한 줄 설명). 점검 정의와 이미 구한 값만 본다 — 새 쿼리는 없다."""
+    worst = YELLOW if c.label in SIGNAL_CHECKS else \
+        (RED if c.stage in COLLECT_STAGES else YELLOW)
+    if c.failed(value):
+        # 차단(403/429)이면 숫자가 0 으로 떨어진다. '기준 미달' 과 '아예 안 들어왔다'
+        # 는 대응이 다르다 — 전자는 임계값을 의심하고, 후자는 로그에서 차단을 찾는다.
+        if c.mode == 'min' and value <= 0:
+            return worst, '완전히 멈췄다 (0%s)' % c.unit
+        sign = '미만' if c.mode == 'min' else '초과'
+        return worst, '%s%s — 기준 %s%s %s' % (_num(value), c.unit,
+                                               _num(c.threshold), c.unit, sign)
+    # threshold 가 0 인 점검(이탈·급락 건수)은 근접이라는 게 없다.
+    if c.threshold > 0:
+        near = ((value < c.threshold * (1 + NEAR_MARGIN)) if c.mode == 'min'
+                else (value > c.threshold * (1 - NEAR_MARGIN)))
+        if near:
+            return YELLOW, '%s%s — 기준(%s%s)에 근접' % (_num(value), c.unit,
+                                                        _num(c.threshold), c.unit)
+    return GREEN, '%s%s' % (_num(value), c.unit)
+
+
 # ── Slack ────────────────────────────────────────────────
 
 def _send_slack(text: str) -> None:
@@ -483,17 +537,34 @@ def _send_slack(text: str) -> None:
 
 # ── 실행 ─────────────────────────────────────────────────
 
-def _check_taxonomy(conn) -> tuple[list[str], list[str]]:
+def _row(stage: str, label: str, color: str, note: str, ok: bool, text: str,
+         value=None, unit: str = '', hint: str = '', detail=None) -> dict:
+    """신호등 한 줄.
+
+    ok 는 '기존 기준을 통과했나'(파수꾼 경보용), color 는 '얼마나 급한가'
+    (신호등용)다. 둘은 다르다 — 통과했지만 기준에 근접한 점검은 ok=True 인
+    채로 노랑이 된다. 이걸 하나로 섞으면 신호등을 켜는 순간 파수꾼이 매일
+    울리게 된다.
+    """
+    return {'stage': stage, 'label': label, 'color': color, 'note': note,
+            'ok': ok, 'text': text, 'value': value, 'unit': unit,
+            'hint': hint, 'detail': detail or []}
+
+
+def _check_taxonomy(conn) -> list[dict]:
     """분류 키워드 목록이 낡았는지 점검한다.
 
     하드코딩된 목록은 반드시 낡는다. 새 성분 트렌드나 마케팅 용어가 나오면
     조용히 미분류로 빠진다 (PDRN이 78회 등장하는데 목록에 없었던 것이 그 예).
     커버리지 하락과 미등록 빈출어를 감시해 목록을 갱신할 시점을 알린다.
+
+    분류는 가공이다 — 목록을 고치고 다시 돌리면 그대로 복구된다. 그래서
+    깨져도 노랑이다(_grade 와 같은 이유).
     """
     from collector.taxonomy import coverage, discover
 
-    passed: list[str] = []
-    failed: list[str] = []
+    def row(label, ok, text, note):
+        return _row('taxonomy', label, GREEN if ok else YELLOW, note, ok, text)
 
     with conn.cursor() as cur:
         cur.execute("""
@@ -509,41 +580,119 @@ def _check_taxonomy(conn) -> tuple[list[str], list[str]]:
         ours = [r['goods_name'] if isinstance(r, dict) else r[0] for r in cur.fetchall()]
 
     if not ours:
-        return passed, ['⚠️ 분류 점검 — 자사 상품이 없어 건너뜀']
+        return [row('분류 점검', False, '⚠️ 분류 점검 — 자사 상품이 없어 건너뜀',
+                    '자사 상품이 없어 건너뜀')]
+
+    out: list[dict] = []
 
     # 자사는 우리가 직접 아는 제품이므로 100%에 가까워야 한다
     ours_cov = coverage(ours, 'efficacy')
     if ours_cov < 90:
-        failed.append(
+        out.append(row(
+            '자사 효능 분류 커버리지', False,
             f"❌ 자사 효능 분류 커버리지: {ours_cov}% (기준 90% 미만)\n"
-            f"     → 신제품 라인의 용어가 taxonomy.EFFICACY에 없다"
-        )
+            f"     → 신제품 라인의 용어가 taxonomy.EFFICACY에 없다",
+            f"{ours_cov}% — 기준 90% 미만"))
     else:
-        passed.append(f"✅ 자사 효능 분류 커버리지: {ours_cov}%")
+        out.append(row('자사 효능 분류 커버리지', True,
+                       f"✅ 자사 효능 분류 커버리지: {ours_cov}%", f"{ours_cov}%"))
 
     # 시장은 헤어·바디·향수까지 섞여 있어 낮은 것이 정상. 급락만 본다.
     mkt_cov = coverage(market, 'efficacy')
     if mkt_cov < 35:
-        failed.append(
+        out.append(row(
+            '시장 효능 분류 커버리지', False,
             f"❌ 시장 효능 분류 커버리지: {mkt_cov}% (기준 35% 미만)\n"
-            f"     → 시장 용어가 크게 바뀌었을 수 있다"
-        )
+            f"     → 시장 용어가 크게 바뀌었을 수 있다",
+            f"{mkt_cov}% — 기준 35% 미만"))
     else:
-        passed.append(f"✅ 시장 효능 분류 커버리지: {mkt_cov}%")
+        out.append(row('시장 효능 분류 커버리지', True,
+                       f"✅ 시장 효능 분류 커버리지: {mkt_cov}%", f"{mkt_cov}%"))
 
     # 자주 나오는데 어느 축에도 안 걸리는 말 = 목록에 추가할 후보
     candidates = [c for c in discover(market, min_count=30) if c[2] == 'tag']
     if len(candidates) > 5:
         top = ', '.join(f"{t}({n}회)" for t, n, _ in candidates[:6])
-        failed.append(
+        out.append(row(
+            '미등록 빈출 포지셔닝어', False,
             f"❌ 미등록 빈출 포지셔닝어 {len(candidates)}개 (기준 5개 초과)\n"
             f"     → {top}\n"
-            f"     → taxonomy.py에 추가할지 검토 필요"
-        )
+            f"     → taxonomy.py에 추가할지 검토 필요",
+            f"{len(candidates)}개 — 기준 5개 초과"))
     else:
-        passed.append(f"✅ 미등록 빈출 포지셔닝어: {len(candidates)}개")
+        out.append(row('미등록 빈출 포지셔닝어', True,
+                       f"✅ 미등록 빈출 포지셔닝어: {len(candidates)}개",
+                       f"{len(candidates)}개"))
 
-    return passed, failed
+    return out
+
+
+def run_checks(stage: str | None = None) -> list[dict]:
+    """점검을 돌리고 신호등 행 목록을 돌려준다. 슬랙은 보내지 않는다.
+
+    verify() 와 신호등이 둘 다 이걸 쓴다. 판정 기준이 두 벌이 되면 반드시
+    어긋난다 — 신호등은 초록인데 파수꾼은 울리는 식으로.
+    """
+    targets = [c for c in CHECKS if stage is None or c.stage == stage]
+    run_taxonomy = stage in (None, 'taxonomy')
+    rows: list[dict] = []
+
+    conn = get_conn()
+    conn.autocommit = True
+    try:
+        with conn.cursor() as cur:
+            for c in targets:
+                try:
+                    cur.execute(c.sql)
+                    row = cur.fetchone()
+                    value = float(list(row.values())[0] if isinstance(row, dict) else row[0])
+                except Exception as e:
+                    why = str(e).splitlines()[0][:80]
+                    # 점검이 못 돌았으면 '이상 없음'이 아니라 '모른다'다.
+                    # 모르는 것을 초록으로 두면 신호등이 거짓말을 한다.
+                    rows.append(_row(c.stage, c.label, YELLOW,
+                                     f"점검 쿼리 실패: {why}", False,
+                                     f"⚠️ {c.label} — 점검 쿼리 실패: {why}",
+                                     unit=c.unit, hint=c.hint))
+                    continue
+
+                color, note = _grade(c, value)
+                num = _num(value)
+                detail: list[str] = []
+                if c.failed(value):
+                    sign = '미만' if c.mode == 'min' else '초과'
+                    msg = (f"❌ {c.label}: {num}{c.unit} "
+                           f"(기준 {int(c.threshold)}{c.unit} {sign})\n     → {c.hint}")
+                    # 숫자만 울리면 결국 DB 를 뒤져야 해서 아무도 안 본다.
+                    # 무엇이 걸렸는지 한 줄씩 붙인다 (최대 8줄).
+                    if c.detail_sql:
+                        try:
+                            cur.execute(c.detail_sql)
+                            for r in cur.fetchall()[:8]:
+                                vals = list(r.values()) if isinstance(r, dict) else list(r)
+                                detail.append(" · ".join(str(v) for v in vals))
+                                msg += "\n       · " + detail[-1]
+                        except Exception as e:
+                            msg += f"\n       (목록: {str(e).splitlines()[0][:40]})"
+                    rows.append(_row(c.stage, c.label, color, note, False, msg,
+                                     value=num, unit=c.unit, hint=c.hint, detail=detail))
+                else:
+                    rows.append(_row(c.stage, c.label, color, note, True,
+                                     f"✅ {c.label}: {num}{c.unit}",
+                                     value=num, unit=c.unit, hint=c.hint))
+
+        if run_taxonomy:
+            try:
+                rows += _check_taxonomy(conn)
+            except Exception as e:
+                why = str(e).splitlines()[0][:80]
+                rows.append(_row('taxonomy', '분류 점검', YELLOW,
+                                 f"점검 실패: {why}", False,
+                                 f"⚠️ 분류 점검 실패: {why}"))
+    finally:
+        conn.close()
+
+    return rows
 
 
 def verify(stage: str | None = None, notify: bool = True, quiet: bool = False) -> bool:
@@ -557,50 +706,11 @@ def verify(stage: str | None = None, notify: bool = True, quiet: bool = False) -
         print(f"'{stage}' 단계에 정의된 점검이 없습니다", flush=True)
         return True
 
-    conn = get_conn()
-    conn.autocommit = True
-    passed: list[str] = []
-    failed: list[str] = []
-
-    try:
-        with conn.cursor() as cur:
-            for c in targets:
-                try:
-                    cur.execute(c.sql)
-                    row = cur.fetchone()
-                    value = float(list(row.values())[0] if isinstance(row, dict) else row[0])
-                except Exception as e:
-                    failed.append(f"⚠️ {c.label} — 점검 쿼리 실패: {str(e).splitlines()[0][:80]}")
-                    continue
-
-                num = int(value) if value == int(value) else value
-                if c.failed(value):
-                    sign = '미만' if c.mode == 'min' else '초과'
-                    msg = (f"❌ {c.label}: {num}{c.unit} "
-                           f"(기준 {int(c.threshold)}{c.unit} {sign})\n     → {c.hint}")
-                    # 숫자만 울리면 결국 DB 를 뒤져야 해서 아무도 안 본다.
-                    # 무엇이 걸렸는지 한 줄씩 붙인다 (최대 8줄).
-                    if c.detail_sql:
-                        try:
-                            cur.execute(c.detail_sql)
-                            for r in cur.fetchall()[:8]:
-                                vals = list(r.values()) if isinstance(r, dict) else list(r)
-                                msg += "\n       · " + " · ".join(str(v) for v in vals)
-                        except Exception as e:
-                            msg += f"\n       (목록: {str(e).splitlines()[0][:40]})"
-                    failed.append(msg)
-                else:
-                    passed.append(f"✅ {c.label}: {num}{c.unit}")
-
-        if run_taxonomy:
-            try:
-                tp, tf = _check_taxonomy(conn)
-                passed += tp
-                failed += tf
-            except Exception as e:
-                failed.append(f"⚠️ 분류 점검 실패: {str(e).splitlines()[0][:80]}")
-    finally:
-        conn.close()
+    rows = run_checks(stage)
+    # 경보는 '기존 기준을 넘었나'(ok)로만 가른다. 신호등의 노랑(기준 근접)은
+    # 여기 들어오지 않는다 — 들어오면 파수꾼이 매일 울리게 된다.
+    passed = [r['text'] for r in rows if r['ok']]
+    failed = [r['text'] for r in rows if not r['ok']]
 
     scope = f"[{stage}] " if stage else ""
     print(f"\n=== 파수꾼 점검 {scope}— 통과 {len(passed)} / 실패 {len(failed)} ===", flush=True)
@@ -623,6 +733,22 @@ def main() -> int:
     quiet = '--quiet' in sys.argv
     no_notify = '--no-notify' in sys.argv
     stage = args[0] if args else None
+
+    # 신호등용. 사람용 출력도 슬랙도 없이 판정 결과만 내보낸다.
+    # 빨강이 있어도 0 으로 끝낸다 — 보고하는 게 일이지 실패한 게 아니다.
+    if '--json' in sys.argv:
+        rows = run_checks(stage)
+        counts = {RED: 0, YELLOW: 0, GREEN: 0}
+        for r in rows:
+            counts[r['color']] += 1
+        # 콘솔 코드페이지에 맡기지 않는다. 기계가 읽는 출력이라 cp949 콘솔에서
+        # 한글이 터지면 신호등이 통째로 못 돈다.
+        out = json.dumps({'stage': stage, 'rows': rows, 'counts': counts},
+                         ensure_ascii=False)
+        sys.stdout.buffer.write(out.encode('utf-8') + b'\n')
+        sys.stdout.buffer.flush()
+        return 0
+
     ok = verify(stage=stage, notify=not no_notify, quiet=quiet)
     return 0 if ok else 1
 

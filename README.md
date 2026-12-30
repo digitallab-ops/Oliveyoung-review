@@ -226,8 +226,9 @@ Claude API 호출은 응답 생성에 수 초가 걸립니다. 분석 결과를 
 | **프로모션** | 올영픽·오특에 뭘 넣을까 | 월별 큐레이션 컨셉 분석 · 자사 대응 액션 포인트 · 특가 이력 |
 | **리뷰·CS** | 뭐가 불만인가 | 리뷰 추이(월간/주간) · 상품별 키워드 · 부정 이슈 · AI 상품 요약 |
 
-이 외에 **멀티플랫폼 AI 챗봇**(올리브영·쿠팡·네이버 교차 질의, 스트리밍 응답)과
-**파수꾼 Slack 경보**(수집 이상 자동 감지)가 상시 동작합니다.
+이 외에 **멀티플랫폼 AI 챗봇**(올리브영·쿠팡·네이버 교차 질의, 스트리밍 응답),
+**파수꾼 Slack 경보**(수집 이상 자동 감지), **수집 신호등**(하루 한 번 🔴/🟡/🟢 요약)이
+상시 동작합니다.
 
 ---
 
@@ -243,7 +244,7 @@ Claude API 호출은 응답 생성에 수 초가 걸립니다. 분석 결과를 
 | 차트 | Recharts |
 | 배포 | Vercel (ISR + On-demand Revalidation) |
 | 스케줄러 | Windows Task Scheduler + PowerShell |
-| 알림 | Slack Incoming Webhook (수집 결과 + 파수꾼 경보) |
+| 알림 | Slack Incoming Webhook (수집 결과 + 파수꾼 경보 + 수집 신호등) |
 | 분석 | Google Analytics 4 (탭·플랫폼 전환 이벤트) |
 | AI — 웹 | OpenAI `gpt-5.4-mini` (대시보드 인사이트 + 챗봇) |
 | AI — 브리핑 | OpenAI `gpt-4o` (일 1회, 품질 우선) |
@@ -271,7 +272,10 @@ Claude API 호출은 응답 생성에 수 초가 걸립니다. 분석 결과를 
 ├── mcp-server/
 │   └── server.py              # Python MCP 서버 (FastMCP / SSE)
 ├── scripts/
-│   ├── _common.ps1            # 공통 유틸 (Swit 알림, 로그, 타임아웃)
+│   ├── _common.ps1            # 공통 유틸 (Slack 알림, 로그, 타임아웃, 작업 상태)
+│   ├── run_traffic_light.ps1  # ★ 수집 신호등 — 하루 1회 🔴/🟡/🟢 요약
+│   ├── task_guard.ps1         # 작업 스케줄러 경로 교정 + 실패 감시
+│   ├── run_sentinel.ps1       # 파수꾼 전체 스윕
 │   ├── run_review_collector.ps1
 │   ├── run_rank_collector.ps1
 │   └── run_promo_collector.ps1
