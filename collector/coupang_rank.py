@@ -23,6 +23,13 @@ OUR_IDENTIFIERS = [BRAND_QUERY, "cellfusionc", "cell fusion c"]
 # 수집 시작 시 DB에서 로드한 자사 product_id 집합 (정확도 우선 체크)
 _our_product_ids: set = set()
 
+# 자사 product_id 를 얼마나 거슬러 올라가 모을지.
+#
+# 무한정 모으면 한 번 잘못 붙은 자사 표시가 영영 안 떨어진다. 반대로 너무
+# 짧으면 가끔만 노출되는 상품이 빠진다. 순위는 하루 4번 쌓이므로 30일이면
+# 한 달에 한 번이라도 잡힌 상품은 다 들어오고, 단종된 상품은 한 달 뒤 빠진다.
+OUR_ID_LOOKBACK_DAYS = 30
+
 
 def _is_ours(product_id: str, product_name: str) -> bool:
     if product_id and product_id in _our_product_ids:
@@ -32,12 +39,36 @@ def _is_ours(product_id: str, product_name: str) -> bool:
 
 
 def _load_our_product_ids(conn) -> set:
-    try:
-        with conn.cursor() as cur:
-            cur.execute("SELECT product_id FROM products WHERE is_ours = TRUE")
-            return {r['product_id'] for r in cur.fetchall()}
-    except Exception:
-        return set()
+    """최근 순위 기록에서 자사로 판정된 product_id 를 모은다.
+
+    원래는 `SELECT product_id FROM products WHERE is_ours = TRUE` 였는데
+    쿠팡 쪽 products 에는 is_ours 컬럼이 아예 없다(db/coupang_schema.py).
+    그래서 매 실행 UndefinedColumn 으로 죽었고 except 가 삼켜서
+    2026-12 한 달 내내 '자사 등록 상품 0개 로드'만 찍혔다.
+
+    컬럼을 새로 만들어 채우는 건 답이 아니다. 쿠팡에는 자사 상품을 알려주는
+    원천이 따로 없다 — products 자체가 search_rankings/category_rankings 의
+    is_ours 행에서 만들어진다(collector/coupang_pipeline.py). 즉 그 컬럼을
+    백필해 봐야 아래 _is_ours 의 상품명 매칭 결과를 한 번 더 옮겨 적는 것뿐이다.
+    그래서 원천인 순위 테이블을 직접 읽는다.
+
+    그래도 읽을 값이 있는 이유: 같은 상품이라도 광고 칸·캐러셀에서는 상품명
+    요소가 비어 오는 때가 있어 그 줄만 자사에서 빠진다. 한 번이라도 제대로 된
+    이름으로 잡힌 product_id 를 기억해 두면 그런 줄도 자사로 집힌다.
+
+    실패하면 삼키지 않고 올린다. 부르는 쪽(run)이 로그를 남기고 이어간다.
+    """
+    with conn.cursor() as cur:
+        cur.execute("""
+            SELECT DISTINCT product_id FROM (
+                SELECT product_id FROM search_rankings
+                WHERE is_ours AND rank_date >= CURRENT_DATE - %s
+                UNION ALL
+                SELECT product_id FROM category_rankings
+                WHERE is_ours AND rank_date >= CURRENT_DATE - %s
+            ) t
+        """, (OUR_ID_LOOKBACK_DAYS, OUR_ID_LOOKBACK_DAYS))
+        return {r['product_id'] for r in cur.fetchall()}
 
 SEARCH_KEYWORDS = [
     '셀퓨전씨',
@@ -427,8 +458,20 @@ def run():
 
     try:
         init_db(conn=conn)
-        _our_product_ids = _load_our_product_ids(conn)
-        print(f"  자사 등록 상품 {len(_our_product_ids)}개 로드")
+        # 못 불러와도 수집은 계속한다(상품명 매칭으로도 대부분 잡힌다).
+        # 다만 조용히 빈 집합으로 넘어가지는 않는다 — 그래서 한 달을 놓쳤다.
+        try:
+            _our_product_ids = _load_our_product_ids(conn)
+        except Exception as e:
+            _our_product_ids = set()
+            print(f"  [경고] 자사 product_id 로드 실패 — 이번 실행은 상품명 매칭만 쓴다: "
+                  f"{type(e).__name__}: {e}")
+        else:
+            print(f"  자사 product_id {len(_our_product_ids)}개 로드 "
+                  f"(최근 {OUR_ID_LOOKBACK_DAYS}일 순위 기록)")
+            if not _our_product_ids:
+                print("  [경고] 최근 순위 기록에 자사 상품이 한 건도 없다 — "
+                      "상품명 매칭만으로 판정한다")
         driver = _init_driver()
 
         # ── 검색 순위 ──────────────────────────────
