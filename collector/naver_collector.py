@@ -92,6 +92,38 @@ def _infer_brand(title: str):
 
 # ── API 호출 ─────────────────────────────────────────────────────────────────
 
+# DataLab 은 같은 요청에도 간헐적으로 400 을 돌려준다.
+# 2026-12-30 21:00 실행이 400 Bad Request 로 죽어 그 회차가 통째로 날아갔는데,
+# 같은 날 09:00 실행은 45개를 받았고 22:35 에 손으로 같은 payload 를 보냈을 때도
+# 200 이었다. 아래 payload 는 실행 시각을 타지 않는다 — 날짜를 %Y-%m-%d 로만
+# 쓰니 그날 안에서는 언제 돌든 값이 같고, 키워드 그룹도 상수다. 즉 09:00·21:00·
+# 22:35 가 완전히 같은 요청이었다. 우리 payload 가 틀린 게 아니라 저쪽 일시 오류다.
+#
+# 한 번 튕겼다고 그 회차를 버리면 하루 두 번 중 한 번이 통으로 사라진다.
+# 그래서 짧게 재시도한다. 401/403 은 키 문제라 기다려도 똑같으니 바로 포기한다.
+_RETRY_WAITS   = (3, 10)      # 첫 시도 + 재시도 2회 = 최대 3번
+_FATAL_STATUS  = {401, 403}
+
+
+def _redact(text: str) -> str:
+    """응답이나 예외 메시지에 키가 섞여 나와도 로그에 남지 않게 지운다."""
+    for secret in (NAVER_ID, NAVER_SECRET):
+        if secret:
+            text = text.replace(secret, "<가려짐>")
+    return text
+
+
+def _response_detail(r) -> str:
+    """raise_for_status 메시지에는 상태 코드와 URL 밖에 없다.
+
+    쿼터 소진인지, payload 가 틀렸는지, 저쪽 장애인지는 본문에만 적혀 있는데
+    예전 코드는 그 본문을 버렸다. 그래서 2026-12-30 의 400 을 사후에 가릴
+    방법이 없었다 — 로그에 남은 건 '400 Bad Request' 한 줄뿐이었다.
+    """
+    body = " ".join((r.text or "").split())
+    return f"HTTP {r.status_code} {_redact(body)[:300]}".strip()
+
+
 def fetch_trends(keywords: list) -> list:
     end   = datetime.today()
     start = end - timedelta(weeks=8)
@@ -101,18 +133,32 @@ def fetch_trends(keywords: list) -> list:
         "timeUnit":      "week",
         "keywordGroups": [{"groupName": kw, "keywords": [kw]} for kw in keywords[:5]],
     }
-    try:
-        r = requests.post(
-            f"{HUB_BASE}/search-trend/v1/search",
-            headers={**_HEADERS, "Content-Type": "application/json"},
-            json=payload,
-            timeout=15,
-        )
-        r.raise_for_status()
-        return r.json().get("results", [])
-    except Exception as e:
-        print(f"  DataLab 오류: {e}")
-        return []
+
+    attempts = len(_RETRY_WAITS) + 1
+    for i, wait in enumerate(_RETRY_WAITS + (None,), start=1):
+        try:
+            r = requests.post(
+                f"{HUB_BASE}/search-trend/v1/search",
+                headers={**_HEADERS, "Content-Type": "application/json"},
+                json=payload,
+                timeout=15,
+            )
+            if r.status_code == 200:
+                return r.json().get("results", [])
+            detail = _response_detail(r)
+            if r.status_code in _FATAL_STATUS:
+                print(f"  DataLab 인증 오류: {detail} — 키를 확인할 것(재시도 안 함)")
+                return []
+        except Exception as e:
+            detail = _redact(f"{type(e).__name__}: {e}")
+
+        if wait is None:
+            print(f"  DataLab 오류: {detail} — {attempts}번 모두 실패")
+            return []
+        print(f"  DataLab 오류: {detail} — {wait}초 뒤 재시도 ({i}/{attempts})")
+        time.sleep(wait)
+
+    return []
 
 
 def search_shopping(query: str, display: int = 40) -> list:
