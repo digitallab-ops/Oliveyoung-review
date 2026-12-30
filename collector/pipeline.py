@@ -333,6 +333,26 @@ def fetch_brand_products_requests(brand_code: str) -> list[dict]:
 # (실측: 로그 31일 중 22일에 최소 1회 강제 종료).
 _LAST_FETCH_BLOCKED = False
 
+# 직전 fetch_new_review_ids 가 '어떻게' 끝났는가. _LAST_FETCH_BLOCKED 는
+# 3개 정렬이 '전부' 막힌 경우만 True 라, 그 사이가 전부 '신규 없음'과 똑같이
+# 빈 리스트로 돌아왔다.
+#   - 부분 차단: 1~2개 정렬만 429 — 나머지 정렬에 신규가 없으면 빈 손이다
+#   - 소프트 차단: 3개 정렬 전부 200 인데 리뷰 목록이 비어서 온다
+# 그래서 competitor_pipeline 이 이 둘을 '더 볼 게 없다'로 읽고 도장을 찍어,
+# 보유 0개인 상품을 14일간 안 보게 만들고 있었다.
+#
+#   sorts          이번에 시도한 정렬 수 (3)
+#   ok_sorts       리뷰 응답다운 리뷰 응답을 한 번이라도 받은 정렬 수
+#                  (200 이기만 한 게 아니라 data.goodsReviewList 가 목록이어야 한다)
+#   blocked_sorts  첫 페이지부터 429/5xx/무응답/리뷰 아닌 응답이라 '전멸'로 센 정렬 수
+#   cut_sorts      몇 페이지 받다가 오류·빈 페이지로 끊긴 정렬 수 (받다 만 것)
+#   rows_seen      서버가 실제로 돌려준 리뷰 행 수 (기존/신규 안 가린다)
+#
+# rows_seen 이 핵심이다. '신규가 없다'(행은 왔는데 전부 이미 가진 것)와
+# '아무것도 안 준다'(행 자체가 0)를 가르는 유일한 신호다.
+_LAST_FETCH_STATUS = {"sorts": 0, "ok_sorts": 0, "blocked_sorts": 0,
+                      "cut_sorts": 0, "rows_seen": 0}
+
 # '차단으로 칠' 상태 코드. cf_request_with_retries 가 재시도를 다 쓴 뒤에도
 # 이 코드가 남아 있으면 일시적 흔들림이 아니라 막힌 것이다.
 retry_statuses_for_block = {429, 500, 502, 503, 504}
@@ -367,13 +387,17 @@ def fetch_new_review_ids(goods_no: str, existing_ids: set, size: int = 50,
     깎아 그날 16:00·17:10 리뷰 수집을 첫 요청부터 429 로 만들었다.
 
     부수효과: 3개 정렬이 전부 429/5xx/무응답이면 _LAST_FETCH_BLOCKED 를 True 로 둔다.
+    부수효과: 정렬별 응답 상태를 _LAST_FETCH_STATUS 에 남긴다(부분/소프트 차단 판별용).
     """
-    global _LAST_FETCH_BLOCKED
+    global _LAST_FETCH_BLOCKED, _LAST_FETCH_STATUS
     url = "https://m.oliveyoung.co.kr/review/api/v2/reviews/cursor"
     sort_types = ["USEFUL_SCORE_DESC", "RATING_DESC", "RATING_ASC"]
     seen_this_run = set()
     by_sort = {st: [] for st in sort_types}
     blocked_sorts = 0
+    cut_sorts = 0
+    ok_sorts = set()
+    rows_seen = 0
 
     # 호출하는 쪽은 번갈아 섞인 결과를 앞에서 자르므로, 정렬당 max_ids/3 이면
     # 산술적으로 충분하다. 다만 한 정렬이 일찍 마르면 모자라므로 절반까지
@@ -405,6 +429,8 @@ def fetch_new_review_ids(goods_no: str, existing_ids: set, size: int = 50,
                 res = cf_request_with_retries('post', url, json=payload, headers=HEADERS_API, timeout=15)
             except Exception as e:
                 print(f"    요청 오류: {e}")
+                if page > 0:
+                    cut_sorts += 1
                 break
 
             if res is None:
@@ -412,6 +438,8 @@ def fetch_new_review_ids(goods_no: str, existing_ids: set, size: int = 50,
                 # 재시도를 다 쓰고도 응답이 없었다 = 사이트가 우리를 안 받아준다
                 if page == 0:
                     blocked_sorts += 1
+                else:
+                    cut_sorts += 1
                 break
 
             if res.status_code != 200:
@@ -421,17 +449,68 @@ def fetch_new_review_ids(goods_no: str, existing_ids: set, size: int = 50,
                 # 받아온 뒤 끊긴 건 부분 성공이라 차단으로 치지 않는다.
                 if page == 0 and res.status_code in retry_statuses_for_block:
                     blocked_sorts += 1
+                else:
+                    # 받다 말았다. 차단은 아니지만 '이 정렬을 다 봤다'고도 못 한다.
+                    cut_sorts += 1
                 break
 
-            body = res.json()
-            data = body.get("data") or {}
-            reviews = data.get("goodsReviewList") or []
-            has_next = data.get("hasNext", False)
-
-            if not reviews:
+            # 200 이라고 다 리뷰 응답은 아니다. 차단 페이지(HTML), 오류 JSON,
+            # data:null 이 전부 200 으로 올 수 있다. 예전엔 `body.get("data") or {}`
+            # 가 그런 응답을 조용히 빈 목록으로 바꿨고, 호출하는 쪽은 그걸
+            # '이 상품은 리뷰가 없다'로 읽었다. 그래서 봉투부터 확인한다.
+            try:
+                body = res.json()
+            except Exception as e:
+                # JSON 이 아니면 리뷰 응답일 수 없다. 예전엔 여기서 예외가
+                # 그대로 올라가 run 이 traceback 으로 죽었다 — 차단 종료 코드도
+                # 마무리 요약도 안 남았다.
+                print(f"    cursor API 응답을 JSON 으로 못 읽었다 ({sort_type}): {e}")
+                if page == 0:
+                    blocked_sorts += 1
+                else:
+                    cut_sorts += 1
                 break
 
-            for r in reviews:
+            data = body.get("data") if isinstance(body, dict) else None
+            reviews = data.get("goodsReviewList") if isinstance(data, dict) else None
+            if not isinstance(reviews, list):
+                print(f"    cursor API 응답이 리뷰 목록이 아니다 ({sort_type}) -스킵")
+                if page == 0:
+                    blocked_sorts += 1
+                else:
+                    cut_sorts += 1
+                break
+
+            # reviewId 가 없는 행은 리뷰가 아니다. 행은 왔는데 전부 그렇다면
+            # 그것도 리뷰 응답이 아니다.
+            rows = [r for r in reviews
+                    if isinstance(r, dict) and r.get("reviewId") is not None]
+            if reviews and not rows:
+                print(f"    cursor API 응답에 reviewId 가 없다 ({sort_type}) -스킵")
+                if page == 0:
+                    blocked_sorts += 1
+                else:
+                    cut_sorts += 1
+                break
+
+            # 여기까지 와야 '이 정렬은 서버가 제대로 답해 줬다'다.
+            # 빈 목록이어도 봉투가 멀쩡하면 '리뷰가 없다'는 답으로 친다.
+            ok_sorts.add(sort_type)
+            has_next = bool(data.get("hasNext", False))
+
+            # 신규든 기존이든, 서버가 리뷰를 '주기는 했는가'. 호출하는 쪽이
+            # 쓰는 신호다.
+            rows_seen += len(rows)
+
+            if not rows:
+                # 앞 페이지가 hasNext=true 라고 해서 넘어온 자리인데 빈 페이지다.
+                # 더 있다던 것이 안 왔다 — 이 정렬을 끝까지 본 게 아니다.
+                if page > 0:
+                    print(f"    더 있다더니 빈 페이지다 ({sort_type} p{page}) -스킵")
+                    cut_sorts += 1
+                break
+
+            for r in rows:
                 rid = r["reviewId"]
                 if rid not in existing_ids and rid not in seen_this_run:
                     by_sort[sort_type].append(rid)
@@ -454,6 +533,13 @@ def fetch_new_review_ids(goods_no: str, existing_ids: set, size: int = 50,
         time.sleep(random.uniform(1.0, 1.5))
 
     _LAST_FETCH_BLOCKED = (blocked_sorts == len(sort_types))
+    _LAST_FETCH_STATUS = {
+        "sorts": len(sort_types),
+        "ok_sorts": len(ok_sorts),
+        "blocked_sorts": blocked_sorts,
+        "cut_sorts": cut_sorts,
+        "rows_seen": rows_seen,
+    }
 
     # 정렬을 번갈아 하나씩 꺼낸다. 앞에서 n 개를 자르면 세 정렬이 n/3 씩 남는다.
     # 다 쓰는 호출자(pipeline.run, backfill)에게는 순서만 바뀌고 집합은 같다.

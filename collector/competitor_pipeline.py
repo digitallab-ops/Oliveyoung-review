@@ -72,6 +72,14 @@ RANKED_WITHIN_DAYS = 30
 # 매 run 마다 정렬 3개를 처음부터 다시 훑는다(상품당 요청 ~30회).
 RECHECK_AFTER_DAYS = 14
 
+# 차단/오류로 접은 run 의 종료 코드. pipeline.run 과 같은 값을 쓴다.
+#
+# 왜 필요한가: 이 모듈은 어떻게 끝나든 return 0 이었다. 그래서 첫 상품부터
+# 429 로 막혀 리뷰를 한 건도 못 받은 run 도 exit 0 으로 끝나고, _common.ps1 이
+# 슬랙에 "[OY] OK CompetitorPipeline 완료" 를 보냈다. 같은 조건에서
+# pipeline.run 은 7 로 끝낸다 — 비0 이어야 작업 스케줄러와 슬랙이 장애를 본다.
+EXIT_BLOCKED = 7
+
 
 def _pick_targets(cur):
     """이번 run 이 볼 상품. 적게 가진 것부터."""
@@ -108,6 +116,25 @@ def _stamp(conn, goods_no):
         )
 
 
+def _fetch_was_confirmed(status) -> bool:
+    """직전 fetch 가 '사이트가 제대로 답해 준' 결과인가.
+
+    3개 정렬이 전부 '리뷰 응답다운 응답'(data.goodsReviewList 가 목록)을
+    받았고, 막히거나 받다 만 정렬이 하나도 없어야 한다. 부분 차단(일부 정렬만
+    429), 받다가 끊긴 정렬, 요청 오류, 200 으로 온 오류 JSON·차단 페이지가
+    여기서 걸린다.
+
+    왜 필요한가: 빈 리스트 하나로는 '더 볼 게 없다'와 '반쪽만 받았다'를 구분할
+    수 없었다. 구분 못 한 채 _stamp 를 찍어서, 리뷰 0개인 상품이 14일 동안
+    대상에서 빠졌다. db/schema.py 의 reviews_fetched_at 주석대로 확정된
+    결과에만 찍는다.
+    """
+    return (status["blocked_sorts"] == 0
+            and status["cut_sorts"] == 0
+            and status["sorts"] > 0
+            and status["ok_sorts"] == status["sorts"])
+
+
 def run(minutes: int = 0, limit: int = 0):
     print(f"=== 경쟁사 리뷰 수집 시작 ({datetime.now().strftime('%Y-%m-%d %H:%M')}) ===\n")
     P.set_min_interval(MIN_INTERVAL_COMPETITOR)
@@ -135,6 +162,11 @@ def run(minutes: int = 0, limit: int = 0):
         total_new = 0
         done = 0
         blocked_streak = 0
+        blocked_abort = False
+        attempted = 0      # fetch_new_review_ids 를 실제로 부른 상품 수
+        confirmed = 0      # 그중 3개 정렬이 전부 리뷰 응답을 준 상품 수
+        detail_tried = 0   # 리뷰 상세를 받아 보려 한 횟수
+        detail_ok = 0      # 그중 실제로 받아온 횟수
 
         for i, product in enumerate(targets):
             goods_no = product["goods_no"]
@@ -154,6 +186,8 @@ def run(minutes: int = 0, limit: int = 0):
             new_ids = fetch_new_review_ids(
                 goods_no, existing_ids,
                 max_ids=max(1, MAX_REVIEWS_PER_PRODUCT - have))
+            attempted += 1
+            status = dict(P._LAST_FETCH_STATUS)
 
             # 세 정렬이 전부 막혔다. 계속 두드리면 차단만 깊어진다.
             # pipeline.run 과 같은 판단 기준을 쓴다.
@@ -163,15 +197,53 @@ def run(minutes: int = 0, limit: int = 0):
                     print(f"\n  [중단] 연속 {blocked_streak}개 상품이 3개 정렬 모두 "
                           f"429/무응답 — 올리브영이 요청을 막고 있다.")
                     print(f"  {i+1}/{len(targets)} 에서 접는다. 남은 상품은 다음 run 이 이어받는다.")
+                    blocked_abort = True
                     break
                 print(f"  ({i+1}/{len(targets)}) {name} — 막힘 {blocked_streak}회")
                 continue
             blocked_streak = 0
 
+            confirmed_fetch = _fetch_was_confirmed(status)
+
+            # 우리가 가진 리뷰는 바로 이 엔드포인트에서 받은 것이다. 그런데
+            # 3개 정렬이 전부 '리뷰 0개'라고 답했다면 앞뒤가 안 맞는다 —
+            # 봉투만 멀쩡한 차단으로 보고 확정에서 뺀다. 상품 하나로 판단할 수
+            # 있는 신호라, 이 run 의 다른 상품이 어땠는지는 보지 않는다.
+            contradicts_db = (confirmed_fetch and have > 0
+                              and status["rows_seen"] == 0)
+            if contradicts_db:
+                confirmed_fetch = False
+
+            if confirmed_fetch:
+                confirmed += 1
+
             if not new_ids:
-                # 사이트에 더 이상 새 리뷰가 없다. 목표에 못 닿아도 여기까지가 전부다.
-                print(f"  ({i+1}/{len(targets)}) {name} — 신규 없음 (보유 {have}개)")
-                _stamp(conn, goods_no)
+                if contradicts_db:
+                    print(f"  ({i+1}/{len(targets)}) {name} — 보유 {have}개인데 "
+                          f"사이트는 리뷰가 없다고 한다 · 도장 보류")
+                elif not confirmed_fetch:
+                    # 부분 차단이거나 요청 오류다. 빈 손인 이유가 '더 볼 게
+                    # 없어서'가 아니므로 도장을 찍지 않는다 — 찍으면 보유 0개인
+                    # 상품이 14일 동안 대상에서 빠진다.
+                    bad = (status["sorts"] - status["ok_sorts"]) + status["cut_sorts"]
+                    print(f"  ({i+1}/{len(targets)}) {name} — 정렬 {bad}/{status['sorts']}개가 "
+                          f"막히거나 끊김 (보유 {have}개) · 도장 보류")
+                elif status["rows_seen"] == 0:
+                    # 3개 정렬이 전부 '리뷰 응답다운 응답'으로 빈 목록을 줬고,
+                    # 우리도 이 상품 리뷰를 가진 적이 없다. 사이트에 리뷰가
+                    # 없는 것이다. 찍어 두지 않으면 매 run 마다 다시 훑는데,
+                    # 대상이 '적게 가진 것부터'라 이런 상품이 늘 맨 앞에 와서
+                    # 뒤 상품 차례가 오지 않는다.
+                    #
+                    # 차단 페이지·오류 JSON 은 여기까지 오지 못한다.
+                    # fetch_new_review_ids 가 봉투를 확인해 차단으로 센다.
+                    print(f"  ({i+1}/{len(targets)}) {name} — 사이트에도 리뷰가 없다")
+                    _stamp(conn, goods_no)
+                else:
+                    # 행은 왔는데 전부 이미 가진 리뷰다. 사이트에 더 이상
+                    # 새 리뷰가 없다 — 목표에 못 닿아도 여기까지가 전부다.
+                    print(f"  ({i+1}/{len(targets)}) {name} — 신규 없음 (보유 {have}개)")
+                    _stamp(conn, goods_no)
                 continue
 
             new_ids = new_ids[:MAX_REVIEWS_PER_PRODUCT - have]
@@ -180,7 +252,9 @@ def run(minutes: int = 0, limit: int = 0):
             saved = 0
             for review_id in new_ids:
                 detail = fetch_review_detail(review_id)
+                detail_tried += 1
                 if detail:
+                    detail_ok += 1
                     insert_review(detail, goods_no, conn=conn)
                     existing_ids.add(review_id)
                     total_new += 1
@@ -188,7 +262,12 @@ def run(minutes: int = 0, limit: int = 0):
                 time.sleep(random.uniform(0.3, 0.7))
 
             print(f"    -> {saved}개 저장 (누적 {have + saved})")
-            if have + saved >= MAX_REVIEWS_PER_PRODUCT:
+            # 목표를 채웠어도 반쪽짜리 응답으로 채운 것이면 찍지 않는다.
+            # 막힌 정렬이 있었다면 거기 있던 리뷰는 아직 못 본 것이고,
+            # 이 run 은 어차피 실패로 끝난다 — 실패한 run 이 '다 받았다'를
+            # 남기면 안 된다. 150개를 채운 상품은 도장이 없어도 다음 run 의
+            # 대상 조회(보유 < 150)에서 빠지므로 잃는 것도 없다.
+            if confirmed_fetch and have + saved >= MAX_REVIEWS_PER_PRODUCT:
                 _stamp(conn, goods_no)
             done += 1
             time.sleep(random.uniform(2.0, 3.5))
@@ -198,6 +277,37 @@ def run(minutes: int = 0, limit: int = 0):
               f"{f' / 남은 상품 {left}개' if left > 0 else ''} ===")
         if total_new > 0:
             revalidate_vercel()
+
+        # 차단으로 접었으면 성공이 아니다. 0 으로 끝내면 _common.ps1 이
+        # "[OY] OK CompetitorPipeline 완료" 를 슬랙에 보내고, 아무것도 못 받은
+        # run 이 정상으로 남는다. pipeline.run 과 같은 코드로 끝낸다.
+        if blocked_abort:
+            print("\n❌ [실패] 올리브영이 요청을 막아 중간에 접었다 "
+                  f"— 상품 {done}개 처리 / 신규 {total_new:,}개.")
+            return EXIT_BLOCKED
+
+        # 리뷰 ID 는 받았는데 상세를 한 건도 못 받았다. 상세 엔드포인트가
+        # 막힌 것이다. 이걸 0 으로 끝내면 "OK 완료 | 신규 0개" 가 간다.
+        if detail_tried and detail_ok == 0:
+            print(f"\n❌ [실패] 리뷰 상세 {detail_tried}건을 요청해 한 건도 "
+                  f"받지 못했다 — 상세 엔드포인트가 막혀 있다.")
+            return EXIT_BLOCKED
+
+        # 시간·한도로 접은 run 도 마찬가지다. 손댄 상품에서 쓸 만한 응답을
+        # 하나도 못 받았고 저장한 것도 없으면 이 run 은 한 일이 없다.
+        #
+        # 왜 따로 보는가: 완전 차단이면 상품 하나가 전멸하는 데 약 48초라,
+        # 연속 3회(중단 판정)에 닿기 전에 시간 분기가 먼저 걸리는 길이 있다.
+        # 그 길로 빠지면 첫 요청부터 막힌 run 이 exit 0 으로 끝나고 슬랙에
+        # "OK 완료" 가 간다.
+        #
+        # 정상으로 받다가 시간을 다 쓴 run 은 여기 걸리지 않는다. 시간 소진
+        # 자체는 실패가 아니다. 리뷰가 정말 0개인 상품만 본 run 도 걸리지
+        # 않는다 — 그건 사이트가 제대로 답해 준 결과다(confirmed 에 센다).
+        if attempted and confirmed == 0 and total_new == 0:
+            print(f"\n❌ [실패] 손댄 상품 {attempted}개가 전부 차단/오류였다 "
+                  f"— 리뷰를 한 건도 받지 못했다.")
+            return EXIT_BLOCKED
         return 0
     finally:
         conn.close()
