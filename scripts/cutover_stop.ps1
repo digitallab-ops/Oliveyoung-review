@@ -93,6 +93,18 @@ $TASKS = @(
 # OY_TaskGuard 는 작업 스케줄러만 읽고 고친다. DB 를 안 건드리므로 멈출 이유가 없다.
 $NO_DB_TASKS = @("OY_MigrationReminder", "OY_TaskGuard")
 
+# 있으면 멈추고, 없어도 울리지 않는 작업.
+#
+# 왜 따로 두나: OY_TrafficLight 는 손으로 등록하는 것이라 기계마다 있을 수도
+# 없을 수도 있다. $TASKS 에 넣으면 등록 전에 '스케줄러에 없는 작업' 으로 걸려
+# 컷오버가 exit 1 로 멈추고, 아무 데도 안 적으면 등록 후에 '목록에 없는 우리
+# 작업' 으로 걸려 또 멈춘다. 둘 다 통과해야 한다.
+#
+# 멈추기는 해야 한다 — 파수꾼을 돌려 DB 를 읽으므로, 컷오버 중에 돌면
+# 옮기는 중인 옛 DB 에 붙어 '전부 빨강' 을 슬랙에 쏜다. 읽기만 하니 덤프를
+# 망치지는 않지만, 그 시각에 오는 빨강은 전부 거짓말이다.
+$OPTIONAL_TASKS = @("OY_TrafficLight")
+
 Write-Host "=== 컷오버 1단계: 멈추기 ===" -ForegroundColor Cyan
 Write-Host "시각: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') KST`n"
 
@@ -103,6 +115,14 @@ foreach ($n in $TASKS) {
     $t = Get-ScheduledTask -TaskName $n -ErrorAction SilentlyContinue
     if (-not $t) { $missing += $n; continue }
     $state[$n] = $t.State.ToString()
+}
+# 선택 작업은 있을 때만 멈춘다. 없는 것은 빠뜨린 게 아니다.
+foreach ($n in $OPTIONAL_TASKS) {
+    $t = Get-ScheduledTask -TaskName $n -ErrorAction SilentlyContinue
+    if ($t) {
+        $state[$n] = $t.State.ToString()
+        Write-Host "   선택 작업 발견 — $n 도 같이 멈춘다" -ForegroundColor DarkGray
+    }
 }
 if ($missing) {
     Write-Host "!! 스케줄러에 없는 작업 $($missing.Count)개 — $($missing -join ', ')" -ForegroundColor Red
@@ -119,7 +139,7 @@ if ($missing) {
 # 그 데이터는 새 DB 에 없다. 목록이 손으로 관리되는 한 반드시 어긋나므로
 # 기계가 대조한다. 남의 DB 를 쓰는 CmsLab_*/CMSLab_* 는 일부러 뺀다.
 $known = [System.Collections.Generic.HashSet[string]]::new(
-    [string[]]($TASKS + $NO_DB_TASKS), [System.StringComparer]::OrdinalIgnoreCase)
+    [string[]]($TASKS + $NO_DB_TASKS + $OPTIONAL_TASKS), [System.StringComparer]::OrdinalIgnoreCase)
 $strays = @(Get-ScheduledTask -ErrorAction SilentlyContinue |
             Where-Object { $_.TaskName -match '^(OY_|CP_|Naver_)' -and
                            $_.TaskName -notlike 'CmsLab_*' -and

@@ -57,18 +57,16 @@
 | `OY_MCPWarm` | 주기 | `ping_mcp.ps1` | MCP 콜드스타트 방지 |
 | `Naver_Collector_AM/PM` | 09:00 / 21:00 | (직접 실행) | 네이버 트렌드·검색순위 |
 
-### 아직 등록되지 않은 것
+### 감시 쪽 태스크
 
-`scripts\run_sentinel.ps1`(파수꾼 **전체 스윕**)은 만들어져 있으나 태스크로 등록되지 않았습니다.
-각 수집기 뒤에 붙은 단계별 점검은 동작하지만, 자사 데이터 완전성·AI 생성물 같은
-**어느 수집기에도 속하지 않는 항목**은 이 스윕에서만 확인됩니다. 매일 10시쯤 등록을 권장합니다.
+| 태스크 | 시각 | 스크립트 | 역할 |
+|---|---|---|---|
+| `OY_Sentinel` | 10:00 | `run_sentinel.ps1` | 파수꾼 **전체 스윕** — 어느 수집기에도 안 붙는 항목(자사 완전성·AI 생성물)까지 |
+| `OY_TaskGuard` | 00:20 | (ProgramData 의 `boot.ps1`) | 작업 경로 교정 + 작업 실패 감시 |
+| `OY_TrafficLight` | — | `run_traffic_light.ps1` | **아직 등록 안 됨.** 아래 [3-1장](#3-1-수집-신호등-traffic-light) |
 
-```powershell
-$a = New-ScheduledTaskAction -Execute "powershell.exe" `
-     -Argument '-NoProfile -ExecutionPolicy Bypass -File "C:\loki_project\oliveyounginsight\Ollive0-CellFusionC-Review\scripts\run_sentinel.ps1"'
-$t = New-ScheduledTaskTrigger -Daily -At 10:00
-Register-ScheduledTask -TaskName "OY_Sentinel" -Action $a -Trigger $t -RunLevel Highest
-```
+`OY_Sentinel` 과 `OY_TaskGuard` 는 점검 결과를 알리느라 `10` 으로 끝납니다(`1` 은 실패).
+그래서 `_common.ps1` 의 `$OY_SELF_REPORTING` 에 적어 두고 작업 실패로는 치지 않습니다.
 
 ---
 
@@ -90,6 +88,19 @@ venv\Scripts\python.exe -m collector.sentinel --no-notify    # 슬랙 발송 없
 
 점검 단계: `rank` · `olivepick` · `event` · `review` · `price` · `ours` · `ai` · `taxonomy`
 
+파수꾼 자신의 종료 코드 — **`1` 과 `10` 은 뜻이 다릅니다.**
+
+| 코드 | 뜻 |
+|---|---|
+| `0` | 전 항목 통과 |
+| `10` | 점검을 **끝까지 돌렸고** 이상을 찾았다 (이미 슬랙에 보냈다) |
+| `1` | 그 밖에 — 파이썬이 **traceback 으로 죽은** 경우가 전부 여기다 |
+
+`10` 을 따로 둔 이유: traceback 으로 죽어도 파이썬은 `1` 로 끝납니다. '이상을 찾았다'를
+`1` 로 돌려주면 둘이 같은 값이 되고, 파수꾼이 아예 못 돈 날이 '늘 그렇듯 점검 몇 개
+걸렸겠지'로 읽혀 **신호등에서 초록으로 지나갑니다.** `run_sentinel.ps1` 은 `OY_FAILED`
+건수가 아니라 **파이썬이 돌려준 코드 그대로**(`$global:OY_LAST_CODE`)를 보고 가릅니다.
+
 ### 경보가 오면
 
 | 경보 | 먼저 볼 것 |
@@ -104,6 +115,135 @@ venv\Scripts\python.exe -m collector.sentinel --no-notify    # 슬랙 발송 없
 
 임계값은 **정상치의 절반** 수준으로 잡혀 있습니다(자연 변동에 의한 거짓 경보 방지).
 정상인데 경보가 계속 오면 `collector/sentinel.py`의 `CHECKS`에서 `threshold`를 조정하세요.
+
+---
+
+## 3-1. 수집 신호등 (Traffic Light)
+
+`scripts\run_traffic_light.ps1` — **하루 한 번, 이상이 없어도 한 통 보냅니다.**
+
+### 왜 필요한가
+
+알림은 이미 많습니다. 수집기마다 완료/실패를 쏘고, 파수꾼은 점검이 깨질 때 쏘고,
+작업 스케줄러 파수꾼은 작업이 실패할 때 씁니다. 그런데 **아무 일도 없으면 아무것도
+안 옵니다.** 그래서 '전부 정상'과 '알림 체계가 죽어서 안 온다'가 화면상 똑같습니다 —
+올영픽이 두 달간 조용히 죽어 있던 것이 정확히 그 모양이었습니다.
+
+신호등이 매일 한 통 오는 것 자체가 "이 체계는 살아 있다"는 증거입니다. 안 오면 그게 신호입니다.
+
+### 점검을 새로 하지 않습니다
+
+이미 있는 두 가지를 **읽기만** 합니다. 점검 체계가 두 벌이 되면 반드시 어긋납니다.
+
+| 질문 | 어디서 | 어떻게 |
+|---|---|---|
+| 데이터가 들어왔나 | `collector/sentinel.py` 의 `CHECKS` | `python -m collector.sentinel --json` |
+| 작업이 성공했나 | `_common.ps1` 의 `Get-OyTaskStatus` | `task_guard.ps1` 과 **같은 함수** |
+
+### 판정 기준
+
+| 색 | 언제 | 뜻 |
+|---|---|---|
+| 🔴 | 수집 단계(`rank`·`olivepick`·`review`·`price`·`coupang`·`naver`) 점검이 기준을 넘었다 — 수집량 0건(403/429 차단), 신선도 초과, 시간대 구멍 | 그날 데이터는 **영영 복구되지 않는다**. 지나간 시각의 랭킹은 소급 수집이 안 된다 |
+| 🔴 | 작업의 **마지막 실행이 실패**했다 | 이번 차례는 안 돈 것이다 |
+| 🟡 | 가공 단계(`event`·`ours`·`ai`·`taxonomy`) 점검이 기준을 넘었다 | 고치고 다시 돌리면 복구된다 |
+| 🟡 | `자사 랭킹 이탈`·`자사 순위 급락` — 파이프라인이 아니라 **우리 상품**이 밀린 것 | 수집은 멀쩡하다. 빨강으로 올리면 진짜 장애가 묻힌다 |
+| 🟡 | 통과했지만 기준에서 20%(`NEAR_MARGIN`) 안쪽 | 내일 빨개질 것을 오늘 보여 준다 |
+| 🟡 | 점검 쿼리 자체가 실패해서 판정을 못 했다 | 모르는 것을 초록으로 두지 않는다 |
+| 🟢 | 그 외 | |
+
+**기준 근접(🟡)은 파수꾼 경보를 울리지 않습니다.** 통과는 통과이기 때문입니다 —
+이걸 섞으면 신호등을 켜는 순간 파수꾼이 매일 울립니다(`sentinel.py` 의 `ok` 와 `color` 가 그래서 따로입니다).
+
+#### 안 보는 자리 — 알고 비워 뒀습니다
+
+**작업이 예정 시각에 아예 안 뜬 것은 못 잡습니다.** 보는 것은 작업 스케줄러의
+*마지막 실행 결과* 하나뿐이고, 안 뜬 회차의 결과 코드는 **어제 성공한 0 그대로**라
+초록으로 지나갑니다. 꺼져 있는(Disabled) 작업과 지워진 작업도 마찬가지입니다.
+잡으려면 회차마다 예정 시각을 적어 두고 대조하는 체계가 따로 필요한데,
+**'하루 한 통' 밖으로 커지지 않게 이번에는 일부러 뺐습니다.** 메시지에도 매번
+한 줄로 적힙니다. 작업이 떴는지는 `OY_TaskGuard`(00:20)와 작업 스케줄러 화면에서 봅니다.
+
+#### 예외는 작업별로만 둡니다
+
+`_common.ps1` 의 `$OY_EXPECTED_CODES` 는 **작업 이름 → 그 작업에서만 눈감아 줄 코드**입니다.
+
+| 작업 | 눈감아 주는 코드 | 이유 |
+|---|---|---|
+| `OY_SlackBot` | `4294770688` (0xFFFD0000) | 상주형이 10분마다 자신을 다시 띄운다 |
+| `OY_Sentinel` | `10` | 점검이 걸렸고 그 자체로 이미 슬랙에 보냈다 |
+| `OY_TaskGuard` | `10` | 실패를 찾았고 이미 알렸다. 자기 꼬리를 무는 보고를 막는다 |
+
+코드만 보고 전역으로 빼면 안 됩니다. 0xFFFD0000 을 전역 예외로 두면 **같은 코드가
+수집 작업에서 나와도 조용해집니다.**
+
+**`1` 이 아니라 `10` 인 이유** — `powershell.exe` 는 스크립트가 처리 못 한 오류로 죽을
+때도 `1` 을 돌려줍니다(파일을 못 찾거나, `_common.ps1` 이 없거나, `throw` 가 새거나).
+`1` 을 예외로 두면 '점검이 걸렸다'와 '감시자가 깨졌다'가 같은 색이 되어, **감시자가
+죽은 날이 초록으로 지나갑니다.** 그래서 자체 보고만 `$OY_SELF_REPORT_CODE`(=10)로
+끝내고 `1` 은 실패로 남깁니다. 파수꾼이 5분 제한에 걸려 끊긴 경우도 `1` 입니다 —
+모듈이 끝까지 못 갔으므로 보고가 아닙니다.
+
+마지막 실행 결과를 아예 못 읽으면 `unknown` 입니다. `[int64]$null` 이 `0` 이라
+그대로 두면 '성공'으로 읽히므로, 형 변환 전에 걸러 **신호등은 판정 불가(exit 2)**,
+`task_guard` 는 실패로 셉니다.
+
+> **머지 직후 한 번은 빨강입니다.** 지금 기계에 남아 있는 `OY_Sentinel`·`OY_TaskGuard`
+> 의 마지막 결과는 바뀌기 전 스크립트가 남긴 `1` 이라 새 규칙에서는 실패로 보입니다.
+> 각자 다음 회차(10:00 / 00:20)가 돌면 `10` 으로 바뀌어 조용해집니다. 고장이 아닙니다.
+
+### 쓰는 법
+
+```powershell
+cd C:\loki_project\oliveyounginsight\Ollive0-CellFusionC-Review
+.\scripts\run_traffic_light.ps1 -DryRun   # 보내지 않고 메시지만 확인
+.\scripts\run_traffic_light.ps1           # 슬랙 발송 (+ logs\traffic_light_*.log)
+```
+
+**종료 코드 — '모르는 것'과 '아무도 못 본 보고'를 성공과 구별합니다.**
+
+| 코드 | 뜻 |
+|---|---|
+| `0` | 판정을 마쳤고 전송도 됐다. **빨강이어도 0** (보고하는 게 일이지 실패한 게 아님) |
+| `2` | **판정 불가** — 파수꾼이 못 돌았거나(5분 초과 포함), 출력이 깨졌거나 점검 수가 모자라거나, 작업 목록을 못 읽었다. 그 사실을 🔴 로 보낸다 |
+| `3` | 판정은 했는데 **전송에 실패**했다(웹훅 없음·URI 오류·망 끊김·비2xx). 보고는 `logs\traffic_light_*.log` 에만 남는다 |
+
+둘이 겹치면(판정 불가인데 그 사실조차 못 보냄) **`2` 가 이깁니다.** 더 근본적인 고장이
+`2` 이고, 전송 실패는 로그에 남습니다.
+
+### 등록 (아직 안 되어 있음)
+
+**`-RunLevel Highest` 만으로는 실행 계정이 정해지지 않습니다.** 그것만 주면 등록한
+사람의 계정으로 돌고, 그 사람이 로그오프한 밤에는 안 뜹니다. 기존 `OY_*` 작업은 전부
+`SYSTEM / ServiceAccount / Highest` 로 등록돼 있으므로 `New-ScheduledTaskPrincipal` 로
+같은 주체를 만들어 넘깁니다(이때 `Register-ScheduledTask` 에서 `-RunLevel` 은 뺍니다).
+
+```powershell
+$a = New-ScheduledTaskAction -Execute "powershell.exe" `
+     -Argument '-NoProfile -ExecutionPolicy Bypass -File "C:\loki_project\oliveyounginsight\Ollive0-CellFusionC-Review\scripts\run_traffic_light.ps1"'
+$t = New-ScheduledTaskTrigger -Daily -At 10:20
+$p = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
+Register-ScheduledTask -TaskName "OY_TrafficLight" -Action $a -Trigger $t -Principal $p
+```
+
+확인:
+
+```powershell
+(Get-ScheduledTask OY_TrafficLight).Principal   # SYSTEM / ServiceAccount / Highest
+```
+
+10:20 인 이유 — 10:00 `OY_Sentinel` 스윕이 끝난 뒤이고, 그날 02:00 가격 · 06:00 리뷰 ·
+07:00 이벤트 · 08:00 프로모션이 모두 지나간 시각입니다. 매시 :10 에 뜨는
+`OY_RankCollector` 와도 겹치지 않습니다.
+
+> **컷오버** — `OY_TrafficLight` 는 `cutover_stop.ps1` 의 `$OPTIONAL_TASKS` 에 들어 있습니다.
+> 등록돼 있으면 같이 멈추고, 없으면 울리지 않습니다. 컷오버 중에 돌면 옮기는 중인
+> 옛 DB 를 읽고 '전부 빨강'을 쏘기 때문입니다(읽기만 하므로 덤프는 망치지 않습니다).
+
+> **알림 통수** — 10:00 에 이미 두 통이 갑니다(파수꾼 자체 알림 + `Invoke-Collector` 의 완료/실패 알림).
+> 신호등을 켜면 세 통이 됩니다. 한 통으로 줄이려면 `run_sentinel.ps1` 의
+> `Invoke-Collector` 에 `-extraArgs "--quiet"` 를 주어 파수꾼이 이상 있을 때만 말하게 하세요.
+> 이번 변경에서는 기존 알림을 건드리지 않았습니다 — 쓰던 사람이 정할 일입니다.
 
 ---
 
@@ -552,7 +692,7 @@ npx next build       # 빌드 확인 후 푸시
 
 | 항목 | 상태 |
 |---|---|
-| 파수꾼 전체 스윕 스케줄 미등록 | [2장](#아직-등록되지-않은-것)의 명령으로 등록 필요 |
+| 수집 신호등 스케줄 미등록 | [3-1장](#3-1-수집-신호등-traffic-light)의 명령으로 `OY_TrafficLight` 등록 필요. 등록 전에는 하루 한 통이 안 온다 |
 | `rank_jump` 노이즈 | 임계값 15위 → 상향 검토 |
 | 2026-08 올영픽 데이터 공백 | 복구 불가. 당시 페이지가 이미 교체됨 |
 | 자사 가격 8개 · 전성분 11개 누락 | 연고·파우더 등 전성분 표기가 없는 품목 포함 |

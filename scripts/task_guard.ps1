@@ -32,29 +32,14 @@ $ErrorActionPreference = 'Stop'
 $REPO = Split-Path $PSScriptRoot -Parent
 . "$REPO\scripts\_common.ps1"
 
-# 우리 작업만 본다. loki_project\cmslab_rival 쪽 CmsLab_*/CMSLab_* 는 남의 것이다.
-$OURS = '^(OY_|CP_|Naver_)'
+# 어떤 작업을 보고 어떤 결과 코드를 실패로 칠지는 _common.ps1 이 정한다
+# ($OY_TASK_RE / Get-OyTaskStatus). 신호등도 같은 걸 읽는다 — 목록을 여기
+# 따로 두면 둘이 어긋난 채로 몇 달 간다.
+$OURS = $OY_TASK_RE
 
 # 저장소 폴더 이름. 작업에 박힌 경로에서 이 이름까지를 저장소 뿌리로 본다.
 $REPO_LEAF = Split-Path $REPO -Leaf
 $PATH_RE = "(?i)[A-Za-z]:\\[^""'<>|\r\n]*?$([regex]::Escape($REPO_LEAF))"
-
-# 실패로 치지 않는 결과 코드.
-#   0        성공
-#   267009   실행 중            (0x00041301)
-#   267011   아직 실행된 적 없음 (0x00041303)
-#   267014   사용자가 종료함     (0x00041306)
-#   4294770688 (0xFFFD0000) 는 상주형(OY_SlackBot 등)에서 늘 나온다.
-#              이걸 실패로 치면 매번 울려서 아무도 안 본다. 따로 적어만 둔다.
-$OK_CODES     = @(0, 267009, 267011, 267014)
-$NOISY_CODES  = @(4294770688)
-
-# 비0 이 '고장' 이 아니라 '점검 결과를 알렸다' 는 뜻인 작업들.
-#   OY_Sentinel  — 점검이 하나라도 걸리면 1 로 끝난다. 그 자체로 이미 슬랙에 보낸다.
-#   OY_TaskGuard — 이 스크립트다. 실패를 찾으면 1 로 끝나므로 다음 run 이 자기를
-#                  실패로 읽는다. 자기 꼬리를 무는 보고는 아무도 안 보게 만든다.
-# 둘 다 '참고' 로만 적고 알림에는 넣지 않는다.
-$SELF_REPORTING = @('OY_Sentinel', 'OY_TaskGuard')
 
 function Write-Line([string]$t, [string]$color = 'Gray') {
     if (-not $Quiet) { Write-Host $t -ForegroundColor $color }
@@ -129,17 +114,17 @@ if ($broken) {
 }
 
 # ── 2) 상태 감시 ────────────────────────────────────────
-$failed = @()
-$noisy  = @()
-foreach ($t in $tasks) {
-    $i = $t | Get-ScheduledTaskInfo
-    $code = [int64]$i.LastTaskResult
-    if ($OK_CODES -contains $code) { continue }
-    $when = if ($i.LastRunTime) { $i.LastRunTime.ToString('MM-dd HH:mm') } else { '-' }
-    $line = "{0,-24} {1}  결과={2}" -f $t.TaskName, $when, $code
-    if ($NOISY_CODES -contains $code -or $SELF_REPORTING -contains $t.TaskName) { $noisy += $line }
-    else { $failed += $line }
-}
+# ① 에서 이미 읽어 둔 $tasks 를 그대로 넘긴다. 여기서 다시 열거하면 스냅샷이
+# 두 벌이 되고, 둘째 열거만 실패했을 때 첫 열거가 본 실패가 통째로 사라진다
+# (실패 1건·exit 1 이어야 할 run 이 실패 없음·exit 0 으로 끝났다).
+$status = @(Get-OyTaskStatus -Tasks $tasks)
+
+# 실패로 알리는 것은 '비정상 종료' 뿐이다. 그 작업에서만 눈감아 주기로 한
+# 코드(상주형 재시작, 자체 보고 1)는 참고로만 적는다.
+# 못 읽은 작업(unknown)도 실패 쪽에 넣는다. 모르는 것을 조용히 두면 그 작업은
+# 영영 안 보인다.
+$failed = @($status | Where-Object { $_.Class -in 'failed', 'unknown' } | ForEach-Object { $_.Line })
+$noisy  = @($status | Where-Object { $_.Class -eq 'expected' } | ForEach-Object { $_.Line })
 
 Write-Line ""
 if ($failed) {
@@ -178,5 +163,8 @@ if ($Apply -and ($failed -or $broken -or $fixed)) {
     Send-Slack ($msg -join "`n")
 }
 
-if ($failed -or $broken) { exit 1 }
+# 찾아서 알린 것은 '자체 보고' 다. 10 으로 끝내야 다음 run 이 이걸 고장으로
+# 읽지 않는다. 1 은 남겨 둔다 — 이 스크립트가 처리 못 한 오류로 죽으면
+# powershell 이 1 을 돌려주고, 그건 실패로 보여야 한다 (_common.ps1 참고).
+if ($failed -or $broken) { exit $OY_SELF_REPORT_CODE }
 exit 0

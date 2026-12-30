@@ -17,6 +17,15 @@ $env:PYTHONIOENCODING = "utf-8"
 # 2026-11-03 에 FAILED 가 23 건이었는데 기록은 전부 성공이었다.
 $global:OY_FAILED = 0
 
+# 그중 '시간 초과로 끊은' 건수. 자체 보고로 끝내도 되는지 가르는 데 쓴다 —
+# 시간 초과는 모듈이 끝까지 못 간 것이라 실패이지 보고가 아니다.
+$global:OY_TIMEOUT = 0
+
+# 마지막으로 돌린 모듈의 종료 코드 그대로. OY_FAILED 는 '몇 건 실패했나' 만 세서
+# 파이썬이 '점검을 끝까지 돌리고 이상을 찾았다(10)' 로 끝난 것과 'traceback 으로
+# 죽었다(1)' 를 구별할 수 없다. 둘을 가르려면 코드 자체가 올라와야 한다.
+$global:OY_LAST_CODE = 0
+
 function Exit-Collector {
     if ($global:OY_FAILED -gt 0) {
         Write-Host "[EXIT] 실패 $($global:OY_FAILED)건 — exit 1"
@@ -26,16 +35,30 @@ function Exit-Collector {
 }
 
 function Get-Webhook {
-    $line = Get-Content "$REPO\.env" -Encoding UTF8 |
-            Where-Object { $_ -match "^SLACK_WEBHOOK_URL\s*=" } |
-            Select-Object -First 1
+    # .env 가 없으면 Get-Content 가 던진다. 호출부(수집기 알림)는 그걸 안 받으므로
+    # 여기서 삼키고 빈 문자열로 돌려준다 — '웹훅이 없다' 와 같은 취급이다.
+    try {
+        $line = Get-Content "$REPO\.env" -Encoding UTF8 -ErrorAction Stop |
+                Where-Object { $_ -match "^SLACK_WEBHOOK_URL\s*=" } |
+                Select-Object -First 1
+    } catch {
+        return ""
+    }
     if ($line) { return ($line -split "=", 2)[1].Trim() }
     return ""
 }
 
-function Send-Slack([string]$text) {
+# 보냈는지 못 보냈는지를 돌려준다. $true = 전송 성공.
+#
+# 왜 필요한가: 웹훅이 비었거나 URI 가 틀렸거나 망이 끊겨도 Send-Slack 은
+# 조용히 돌아온다. 신호등이 그걸 모르면 '아무도 못 본 보고' 를 성공으로
+# 끝내고, 결국 "안 오는 것 자체가 신호" 라는 이 체계의 전제가 무너진다.
+function Send-SlackResult([string]$text) {
     $url = Get-Webhook
-    if (-not $url) { return }
+    if (-not $url) {
+        Write-Host "[SLACK] 웹훅이 없다 (.env 의 SLACK_WEBHOOK_URL)"
+        return $false
+    }
     try {
         $body = [System.Text.Encoding]::UTF8.GetBytes(
             (ConvertTo-Json @{ text = $text } -Compress)
@@ -47,8 +70,129 @@ function Send-Slack([string]$text) {
         $stream = $req.GetRequestStream()
         $stream.Write($body, 0, $body.Length)
         $stream.Close()
-        $req.GetResponse().Close()
-    } catch {}
+        $resp = $req.GetResponse()
+        $code = [int]$resp.StatusCode
+        $resp.Close()
+        if ($code -lt 200 -or $code -ge 300) {
+            Write-Host "[SLACK] 전송 실패 — HTTP $code"
+            return $false
+        }
+        return $true
+    } catch {
+        Write-Host "[SLACK] 전송 실패 — $_"
+        return $false
+    }
+}
+
+# 기존 호출부(수집기 알림)는 결과를 안 본다. 반환값이 출력 스트림으로 새면
+# 로그와 요약이 더러워지므로 여기서 삼킨다.
+function Send-Slack([string]$text) {
+    $null = Send-SlackResult $text
+}
+
+# ── 작업 스케줄러 상태 ──────────────────────────────────
+# task_guard.ps1(00:20)과 신호등(run_traffic_light.ps1)이 둘 다 이걸 쓴다.
+# '어떤 코드가 실패인가' 목록이 두 벌이 되면 반드시 어긋난다 — 한쪽에서
+# '상주형이라 정상'으로 빼 둔 코드를 다른 쪽이 매일 실패로 울리는 식으로.
+# 단일 출처는 여기다.
+
+# 우리 작업만 본다. loki_project\cmslab_rival 쪽 CmsLab_*/CMSLab_* 는 남의 것이다.
+$OY_TASK_RE = '^(OY_|CP_|Naver_)'
+
+# 그 자체로 정상인 결과 코드. 작업을 가리지 않는다.
+#   0        성공
+#   267009   실행 중            (0x00041301)
+#   267011   아직 실행된 적 없음 (0x00041303) — 방금 등록한 작업의 정상 상태다
+$OY_OK_CODES = @(0, 267009, 267011)
+
+# '이 작업에서만' 눈감아 줄 코드.
+#
+# ⚠️ 코드만 보고 거르면 안 된다. 0xFFFD0000 은 상주형이 10분마다 자신을 다시
+#    띄우면서 남기는 값인데, 이걸 전역으로 빼 두면 **같은 코드가 수집 작업에서
+#    나와도 조용해진다.** 마찬가지로 OY_Sentinel 을 통째로 빼면 '점검이 걸려서
+#    1' 과 '아예 못 떠서 2147942402' 가 구별되지 않는다. 그래서 작업 이름마다
+#    눈감아 줄 코드를 못 박는다. 여기 적히지 않은 코드는 전부 실패다.
+#
+#   OY_SlackBot  4294770688(0xFFFD0000) — 상주형 재시작. 늘 나온다.
+#   OY_Sentinel  10 — 점검이 걸렸고 그 자체로 이미 슬랙에 보냈다.
+#   OY_TaskGuard 10 — 실패를 찾았고 이미 알렸다. 비0 으로 끝내지 않으면 다음 run 이
+#                     자기를 실패로 읽는다. 자기 꼬리를 무는 보고는 아무도 안 보게 만든다.
+#
+# ⚠️ 1 이 아니라 10 이다. powershell.exe 는 스크립트가 처리 못 한 오류로 죽을 때도
+#    1 을 돌려준다 — 파일을 못 찾거나, _common.ps1 이 없거나, throw 가 새거나.
+#    1 을 예외로 두면 '점검이 걸렸다' 와 '감시자가 깨졌다' 가 같은 색이 되고,
+#    감시자가 죽은 날이 초록으로 지나간다. 자체 보고만 제 코드를 쓰게 하고
+#    1 은 실패로 남긴다 (run_sentinel.ps1 / task_guard.ps1 끝부분 참고).
+$OY_SELF_REPORT_CODE = 10
+$OY_EXPECTED_CODES = @{
+    'OY_SlackBot'  = @(4294770688)
+    'OY_Sentinel'  = @($OY_SELF_REPORT_CODE)
+    'OY_TaskGuard' = @($OY_SELF_REPORT_CODE)
+}
+
+function Get-OyTaskStatus {
+    <#
+    등록된 우리 작업의 마지막 실행 결과.
+
+    Class
+      ok        정상(0) · 실행 중(267009) · 아직 한 번도 안 돎(267011)
+      expected  그 작업에서만 눈감아 주기로 한 코드 ($OY_EXPECTED_CODES)
+      failed    그 외 전부
+      unknown   마지막 실행 결과를 못 읽었다 — 판정 불가 (Code 는 $null)
+
+    ⚠️ 보는 것은 '마지막 실행 결과' 하나뿐이다. 작업이 예정 시각에 아예 안 떴으면
+       결과 코드는 어제 성공한 0 그대로라 여기서는 안 보인다. 꺼져 있는(Disabled)
+       작업도 마지막 결과가 0 이면 ok 다. 그건 이 함수가 답할 수 있는 질문이 아니다.
+
+    -Tasks 로 이미 읽어 둔 목록을 넘기면 다시 열거하지 않는다.
+    같은 스크립트 안에서 두 번 열거하면 두 스냅샷이 어긋난다 — 실제로
+    task_guard 에서 둘째 열거만 실패하면 첫 열거가 본 실패가 통째로 사라졌다.
+
+    열거 실패는 숨기지 않고 던진다. '작업이 하나도 없다' 와 '못 읽었다' 를
+    같은 빈 목록으로 돌려주면 둘 다 초록이 된다.
+    #>
+    param([object[]]$Tasks)
+
+    if (-not $PSBoundParameters.ContainsKey('Tasks')) {
+        $Tasks = @(Get-ScheduledTask -ErrorAction Stop |
+                   Where-Object { $_.TaskName -match $OY_TASK_RE -and $_.TaskName -notlike 'CmsLab_*' })
+    }
+
+    foreach ($t in $Tasks) {
+        $i = $t | Get-ScheduledTaskInfo -ErrorAction Stop
+
+        # ⚠️ [int64]$null 은 0 이다. 작업 정보가 비어서 오면 그 0 이 '성공' 으로
+        #    읽혀 조용히 초록이 된다 — 못 읽은 것과 성공한 것이 같아진다.
+        #    형 변환 전에 비었는지부터 본다.
+        if ($null -eq $i -or $null -eq $i.LastTaskResult) {
+            $when = '-'
+            if ($i -and $i.LastRunTime) { $when = $i.LastRunTime.ToString('MM-dd HH:mm') }
+            [PSCustomObject]@{
+                Name    = $t.TaskName
+                Code    = $null
+                When    = $when
+                Class   = 'unknown'
+                Line    = ("{0,-24} {1}  결과=(못 읽음)" -f $t.TaskName, $when)
+            }
+            continue
+        }
+
+        $code  = [int64]$i.LastTaskResult
+        $okForThis = $OY_EXPECTED_CODES[$t.TaskName]
+
+        if ($OY_OK_CODES -contains $code)                     { $class = 'ok' }
+        elseif ($okForThis -and ($okForThis -contains $code))  { $class = 'expected' }
+        else                                                   { $class = 'failed' }
+
+        $when = if ($i.LastRunTime) { $i.LastRunTime.ToString('MM-dd HH:mm') } else { '-' }
+        [PSCustomObject]@{
+            Name    = $t.TaskName
+            Code    = $code
+            When    = $when
+            Class   = $class
+            Line    = ("{0,-24} {1}  결과={2}" -f $t.TaskName, $when, $code)
+        }
+    }
 }
 
 function Get-Summary([string[]]$lines) {
@@ -227,10 +371,14 @@ function Invoke-CollectorInner([string]$module, [string]$label, [int]$timeoutMin
     $end  = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
     $code = $proc.ExitCode
     if ($timedOut) { $code = 124 }   # 강제 종료된 프로세스의 코드는 믿을 수 없다
+    $global:OY_LAST_CODE = [int]$code
 
     if ($code -ne 0) {
         $global:OY_FAILED++
         if ($timedOut) {
+            # 시간 초과는 '점검 결과를 알렸다' 가 아니다. 모듈이 끝까지 못 갔으므로
+            # 자체 보고 코드로 끝내면 안 된다 (run_sentinel.ps1 이 이 값을 본다).
+            $global:OY_TIMEOUT = [int]$global:OY_TIMEOUT + 1
             Send-Slack "❌❌❌ [OY] $label 시간 초과❌❌❌`n$end`n${timeoutMin}분을 넘겨 강제 종료했다"
             "[$end] FAILED (timeout ${timeoutMin}m)" | Out-File -Append -Encoding UTF8 $logFile
             return
