@@ -170,6 +170,10 @@ HOTDEAL_CONDITIONS = [
     ('today_deal', '오늘의 특가', '02'),
 ]
 MAX_PAGES = 15
+# '목록의 끝' 응답의 본문 크기 상한. 2026-12-30 실측:
+#   p1~p3 정상 11,000~20,000바이트 · p4(끝) 39바이트 · 차단 본문 약 48,000바이트
+# 끝은 39바이트뿐이라 여유를 둬도 정상·차단 어느 쪽과도 안 겹친다.
+HOTDEAL_EMPTY_MAX_BYTES = 500
 
 
 def make_session():
@@ -404,6 +408,17 @@ def fetch_hotdeal_page(session, today_str: str, flt_condition: str, page_idx: in
             link = li.select_one('a[href*="goodsNo"]')
             name = link.get('data-ref-goodsnm', '') if link else ''
         results.append({'goods_no': goods_no, 'name': name, 'category_name': None})
+
+    # 200 인데 상품이 0개다. 두 가지가 섞여 있어 반드시 구별해야 한다.
+    #   목록의 끝 — 본문이 거의 비어 있다(2026-12-30 실측: 39바이트).
+    #   차단 페이지 — 200 으로 내려오지만 본문이 크다(같은 날 403 본문 약 48KB).
+    # 구별 없이 빈 리스트를 돌려주면 호출하는 쪽이 둘 다 '끝' 으로 읽는다.
+    # 2페이지가 차단 페이지인 날, 1페이지 10개가 '오늘 전부' 로 확정돼
+    # 26개짜리 정상 스냅샷을 덮고 종료 코드까지 0 이 된다.
+    if not results and len(r.text.strip()) > HOTDEAL_EMPTY_MAX_BYTES:
+        raise FetchError(
+            f'오특 p{page_idx}: 200 인데 {len(r.text)}바이트에서 상품 0개 '
+            f'— 차단 페이지 의심 (지문 {_impersonate() or "없음"})')
     return results
 
 

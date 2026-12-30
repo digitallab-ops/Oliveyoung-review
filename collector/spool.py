@@ -50,17 +50,25 @@ def _write(kind: str, name: str, payload: dict) -> str:
 
 
 # ── 받기 (DB 불필요) ────────────────────────────────────
-def collect_rankings() -> int:
+def collect_rankings() -> tuple[int, int]:
+    """(받은 수, 이미 받아서 건너뛴 수).
+
+    건너뛴 수를 같이 돌려주는 건 '0개 받음' 두 가지를 구별하기 위해서다.
+    같은 시각에 다시 돌아 전부 건너뛴 것과, 전부 막혀 한 건도 못 받은 것은
+    종료 코드가 달라야 한다.
+    """
     from collector.rank_collector import CATEGORIES, fetch_ranking, warm_session_retry
 
     now = datetime.now(KST)
     stamp = f"{now.date()}_{now.hour:02d}"
     done = 0
+    skipped = 0
     warm_session_retry()
     for cat_name, disp, flt in CATEGORIES:
         name = f"{stamp}_{cat_name}"
         if os.path.exists(os.path.join(SPOOL, "rankings", name + ".json.gz")):
             print(f"  건너뜀 {cat_name} (이 시각 이미 받음)", flush=True)
+            skipped += 1
             continue
         try:
             ranking = fetch_ranking(disp, flt)
@@ -74,7 +82,7 @@ def collect_rankings() -> int:
         done += 1
         print(f"  {cat_name} {len(ranking)}개", flush=True)
         time.sleep(random.uniform(15, 25))
-    return done
+    return done, skipped
 
 
 def collect_promos() -> int:
@@ -146,15 +154,29 @@ def collect_promos() -> int:
     return done
 
 
-def collect() -> None:
+def collect() -> int:
     now = datetime.now(KST)
     print(f"=== 로컬 보관 수집 ({now:%Y-%m-%d %H:%M} KST) ===")
     print("[순위]")
-    a = collect_rankings()
+    a, a_skipped = collect_rankings()
     print("[프로모션]")
     b = collect_promos()
     print(f"\n=== 받음: 순위 {a}개 카테고리 · 프로모션 {b}건 ===")
     status()
+
+    # 한 건도 못 받은 영역이 있으면 성공이 아니다. 여기는 DB 가 죽어 있는
+    # 동안 구멍을 안 내려고 도는 작업이라, 막혀서 빈손으로 끝난 걸 0 으로
+    # 돌려주면 '쌓이고 있다' 고 믿는 사이에 그 시각이 영영 사라진다.
+    # ❌ 로 시작해야 _common.ps1 이 이 줄을 슬랙에 그대로 싣는다.
+    failed = []
+    if a == 0 and a_skipped == 0:      # 이미 받아서 건너뛴 거면 실패가 아니다
+        failed.append("순위")
+    if b == 0:
+        failed.append("프로모션")
+    if failed:
+        print(f"\n❌ [실패] 한 건도 받지 못했다 — {', '.join(failed)}")
+        return 8
+    return 0
 
 
 # ── 현황 ────────────────────────────────────────────────
@@ -248,7 +270,9 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("phase", choices=["collect", "status", "flush"])
     a = ap.parse_args()
-    {"collect": collect, "status": status, "flush": flush}[a.phase]()
+    # collect 가 빈손이면 비0 을 돌려준다. 여기서 안 받아 주면 run_spool.ps1 이
+    # 성공으로 보고 작업 스케줄러에 0x0 으로 남는다.
+    sys.exit({"collect": collect, "status": status, "flush": flush}[a.phase]() or 0)
 
 
 if __name__ == "__main__":
