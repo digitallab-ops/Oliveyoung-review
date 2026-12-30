@@ -4,6 +4,7 @@
   - fetch_new_review_ids / fetch_review_detail / revalidate_vercel 은 가짜로 바꾼다
   - get_conn / init_db / insert_review 도 가짜다 — 커넥션을 열지 않는다
   - time 은 가짜 시계다. sleep 이 시간을 '건너뛴다'
+  - 뒤쪽 fetch_new_review_ids 검증은 cf_request_with_retries 를 가짜로 바꾼다
 
 실행: python -m tests.test_competitor_pipeline   (pytest 로도 돈다)
 """
@@ -76,11 +77,11 @@ class FakeClock:
         self.t += seconds
 
 
-# 정렬 3개가 각각 어떻게 끝났는지를 흉내 낸 결과들.
-#   ok_sorts      200 을 받은 정렬 수
-#   blocked_sorts 첫 페이지부터 429/무응답이라 전멸로 센 정렬 수
-#   cut_sorts     받다가 중간에 끊긴 정렬 수
-#   rows_seen     서버가 돌려준 리뷰 행 수 (기존 포함)
+# fetch_new_review_ids 가 남기는 _LAST_FETCH_STATUS 를 흉내 낸 결과들.
+#   ok      리뷰 응답다운 응답을 받은 정렬 수
+#   blocked 첫 페이지부터 막혀 '전멸'로 센 정렬 수
+#   cut     받다가 중간에 끊긴 정렬 수
+#   rows    서버가 돌려준 리뷰 행 수 (기존 포함)
 OUTCOMES = {
     # 정상 — 신규 리뷰를 준다
     "ok_new":        dict(ids=5,  ok=3, blocked=0, cut=0, rows=60, secs=30),
@@ -88,32 +89,36 @@ OUTCOMES = {
     "no_new":        dict(ids=0,  ok=3, blocked=0, cut=0, rows=60, secs=20),
     # 완전 차단 — 3개 정렬 전부 429/무응답. 상품당 약 48초가 든다.
     "hard_block":    dict(ids=0,  ok=0, blocked=3, cut=0, rows=0,  secs=48),
+    # 소프트 차단 — 200 인데 리뷰 응답이 아니다(오류 JSON·차단 페이지).
+    # fetch_new_review_ids 가 봉투를 확인해 '전멸'로 센다. 그래서 완전 차단과
+    # 같은 모양으로 올라온다 (아래 fetch 쪽 검증 참고).
+    "soft_block":    dict(ids=0,  ok=0, blocked=3, cut=0, rows=0,  secs=15),
     # 부분 차단 — 2개 정렬만 막혔다. 열린 정렬은 기존 리뷰만 줬다.
     "partial_block": dict(ids=0,  ok=1, blocked=2, cut=0, rows=40, secs=35),
+    # 부분 차단인데 열린 정렬이 신규를 준 경우
+    "partial_new":   dict(ids=5,  ok=1, blocked=2, cut=0, rows=40, secs=35),
     # 요청 오류 — 예외로 끊겨 차단으로도 안 세어진 정렬이 있다
     "sort_error":    dict(ids=0,  ok=2, blocked=0, cut=0, rows=40, secs=25),
-    # 받다 만 정렬 — 1페이지는 200 이었는데 2페이지에서 429 로 끊겼다
+    # 받다 만 정렬 — 1페이지는 받았는데 2페이지에서 끊겼다
     "cut_sort":      dict(ids=0,  ok=3, blocked=0, cut=1, rows=50, secs=30),
-    # 소프트 차단 — 3개 정렬 전부 200 인데 목록이 비어서 온다
-    "soft_block":    dict(ids=0,  ok=3, blocked=0, cut=0, rows=0,  secs=15),
-    # 리뷰가 정말 0개인 상품 — 소프트 차단과 응답이 똑같이 생겼다
+    # 리뷰가 정말 0개인 상품 — 3개 정렬이 전부 멀쩡한 봉투로 빈 목록을 줬다
     "really_empty":  dict(ids=0,  ok=3, blocked=0, cut=0, rows=0,  secs=15),
 }
 
 
-def _install(monkey_targets, script, clock=None):
+def _install(targets, script, clock=None, detail=True):
     """가짜 부품을 끼우고 (conn, clock) 을 돌려준다.
 
     script: 상품 순서대로의 OUTCOMES 키 목록.
+    detail: False 면 리뷰 상세 요청이 전부 실패한다.
     """
     clock = clock or FakeClock()
-    conn = FakeConn(monkey_targets)
+    conn = FakeConn(targets)
     seq = iter(script)
     next_id = [900000]
 
     def fake_fetch(goods_no, existing_ids, size=50, max_ids=None):
-        kind = next(seq)
-        o = OUTCOMES[kind]
+        o = OUTCOMES[next(seq)]
         clock.advance(o["secs"])
         P._LAST_FETCH_BLOCKED = (o["blocked"] == 3)
         P._LAST_FETCH_STATUS = {
@@ -134,7 +139,7 @@ def _install(monkey_targets, script, clock=None):
     CP.get_existing_review_ids = lambda *a, **kw: set()
     CP.insert_review = lambda *a, **kw: True
     CP.fetch_new_review_ids = fake_fetch
-    CP.fetch_review_detail = lambda rid: {"review_id": rid}
+    CP.fetch_review_detail = (lambda rid: {"review_id": rid}) if detail else (lambda rid: None)
     CP.revalidate_vercel = lambda *a, **kw: None
     CP.time = clock
     CP.random = type("R", (), {"uniform": staticmethod(lambda a, b: 0.0)})()
@@ -142,14 +147,16 @@ def _install(monkey_targets, script, clock=None):
     return conn, clock
 
 
-def _targets(n, have=0):
-    return [{"goods_no": f"A{i:04d}", "goods_name": f"상품{i}", "have": have}
+def _targets(n, have=0, haves=None):
+    """haves 를 주면 상품별 보유량을 따로 준다."""
+    return [{"goods_no": f"A{i:04d}", "goods_name": f"상품{i}",
+             "have": haves[i] if haves else have}
             for i in range(n)]
 
 
-def _run(script, n=None, minutes=0, limit=0, have=0):
+def _run(script, n=None, minutes=0, limit=0, have=0, haves=None, detail=True):
     n = n if n is not None else len(script)
-    conn, clock = _install(_targets(n, have), script)
+    conn, clock = _install(_targets(n, have, haves), script, detail=detail)
     code = CP.run(minutes=minutes, limit=limit)
     return code, conn
 
@@ -194,17 +201,43 @@ def test_partial_recovery_is_success():
 
 
 def test_soft_block_run_fails():
-    """3개 정렬 전부 200 + 빈 목록만 받은 run. 중단 판정에 안 걸린다."""
+    """200 으로 온 오류 JSON 만 받은 run. 봉투 검사로 차단이 된다."""
     code, conn = _run(["soft_block"] * 4, n=4)
     assert code == CP.EXIT_BLOCKED, code
     assert conn.stamped == []
 
 
-def test_all_partial_block_fails():
-    """손댄 상품이 전부 부분 차단이면 확정이 하나도 없다."""
+def test_all_partial_block_without_new_fails():
+    """손댄 상품이 전부 부분 차단이고 저장한 것도 없으면 실패다."""
     code, conn = _run(["partial_block"] * 3, n=3)
     assert code == CP.EXIT_BLOCKED, code
     assert conn.stamped == []
+
+
+def test_partial_block_that_saved_reviews_is_success():
+    """반쪽 응답이었어도 리뷰가 들어왔으면 그 run 은 일을 한 것이다."""
+    code, conn = _run(["partial_new"] * 2, n=2)
+    assert code == 0, code
+    assert conn.stamped == [], conn.stamped
+
+
+def test_only_empty_products_run_is_success():
+    """손댄 상품이 전부 '리뷰 0개'인 run.
+
+    고치기 전에는 7 로 끝나고 아무것도 안 찍혀, 다음 run 이 같은 상품을
+    처음부터 다시 훑었다(대상 정렬이 '적게 가진 것부터'라 늘 맨 앞이다).
+    사이트가 제대로 답해 준 결과이므로 성공이고, 찍어서 넘어간다.
+    """
+    code, conn = _run(["really_empty"] * 4, n=4)
+    assert code == 0, code
+    assert conn.stamped == ["A0000", "A0001", "A0002", "A0003"], conn.stamped
+
+
+def test_all_details_fail_is_failure():
+    """리뷰 ID 는 받았는데 상세를 한 건도 못 받았다. 상세가 막힌 것이다."""
+    code, conn = _run(["ok_new"] * 2, n=2, detail=False)
+    assert code == CP.EXIT_BLOCKED, code
+    assert conn.stamped == [], conn.stamped
 
 
 def test_no_targets_is_success():
@@ -243,20 +276,24 @@ def test_sort_error_is_not_stamped():
 
 
 def test_soft_block_is_not_stamped():
-    """소프트 차단. 이 run 은 리뷰 행을 한 개도 못 받았다 -> 보류."""
-    code, conn = _run(["soft_block", "soft_block"], n=2)
+    """200 으로 온 오류 JSON. 봉투 검사에서 차단으로 잡혀 안 찍힌다."""
+    code, conn = _run(["ok_new", "soft_block"], n=2)
     assert conn.stamped == [], conn.stamped
 
 
-def test_really_empty_product_is_stamped_at_end():
-    """리뷰가 정말 0개인 상품.
+def test_empty_after_a_normal_product_is_judged_on_its_own():
+    """정상으로 받은 상품 '뒤' 라는 사실은 판단 근거가 아니다.
 
-    대상 정렬이 '적게 가진 것부터'라 0개 상품이 맨 앞에 온다. 그 시점엔
-    소프트 차단과 구분할 증거가 없어 판정을 미뤘다가, 같은 run 의 다른
-    상품이 리뷰 행을 받아 오면 '리뷰 없음'으로 확정한다.
-    이게 없으면 그 상품을 매 run 마다 다시 훑는다.
+    보유분이 있는데 사이트가 3개 정렬 모두 리뷰 0개라고 하면 앞뒤가 안 맞는다
+    — 앞 상품이 정상이었든 아니든 찍지 않는다.
     """
-    code, conn = _run(["really_empty", "ok_new"], n=2)
+    code, conn = _run(["ok_new", "really_empty"], n=2, haves=[0, 40])
+    assert conn.stamped == [], conn.stamped
+
+
+def test_really_empty_product_is_stamped_on_its_own():
+    """보유 0개 + 3개 정렬 전부 '리뷰 없음'. 다른 상품을 보지 않고 찍는다."""
+    code, conn = _run(["really_empty"], n=1)
     assert code == 0, code
     assert conn.stamped == ["A0000"], conn.stamped
 
@@ -268,49 +305,53 @@ def test_reaching_target_is_stamped():
     assert conn.stamped == ["A0000"], conn.stamped
 
 
-def test_blocked_run_stamps_nothing_even_with_empty_products():
-    """차단과 '빈 목록'이 섞인 run. 리뷰 행을 한 개도 못 받았으니 전부 보류."""
-    code, conn = _run(["really_empty", "hard_block", "hard_block", "hard_block"], n=4)
+def test_reaching_target_under_partial_block_is_not_stamped():
+    """반쪽 응답으로 목표를 채웠다. 막힌 정렬의 리뷰는 아직 못 봤다."""
+    code, conn = _run(["partial_new"], n=1, have=CP.MAX_REVIEWS_PER_PRODUCT - 5)
+    assert conn.stamped == [], conn.stamped
+
+
+def test_blocked_products_are_never_stamped():
+    """차단당한 상품에는 어떤 경우에도 안 찍는다."""
+    code, conn = _run(["hard_block"] * 3, n=3)
     assert code == CP.EXIT_BLOCKED, code
     assert conn.stamped == [], conn.stamped
 
 
-def test_empty_product_before_a_block_is_not_stamped():
-    """앞에서는 정상으로 받았지만 run 이 차단으로 접혔다.
-
-    빈 목록을 본 그 시점이 이미 막히기 시작한 때였을 수 있다. 미뤄 둔
-    판정은 버리고 다음 run 이 다시 본다.
-    """
-    code, conn = _run(["ok_new", "really_empty",
-                       "hard_block", "hard_block", "hard_block"], n=5)
-    assert code == CP.EXIT_BLOCKED, code
-    assert conn.stamped == [], conn.stamped
-
-
-# ------------------------------------------- fetch_new_review_ids 의 상태 보고
+# ------------------------------------------- fetch_new_review_ids 의 봉투 검사
 
 class FakeRes:
-    def __init__(self, status_code, reviews=None, has_next=False):
+    """body 를 주면 그대로 돌려주고, raises 를 주면 json() 이 터진다."""
+
+    def __init__(self, status_code, reviews=None, has_next=False,
+                 body=None, raises=None):
         self.status_code = status_code
-        self._reviews = reviews or []
-        self._has_next = has_next
+        self._body = body
+        self._raises = raises
+        if body is None and raises is None:
+            self._body = {"data": {"goodsReviewList": reviews or [],
+                                   "hasNext": has_next}}
 
     def json(self):
-        return {"data": {"goodsReviewList": self._reviews,
-                         "hasNext": self._has_next}}
+        if self._raises:
+            raise self._raises
+        return self._body
 
 
-def _fetch_with(responses):
+def _fetch_with(responses, existing=None):
     """정렬 순서대로 응답을 돌려주는 가짜 네트워크."""
     seq = iter(responses)
     orig_req, orig_sleep = P.cf_request_with_retries, P.time.sleep
     P.cf_request_with_retries = lambda *a, **kw: next(seq)
     P.time.sleep = lambda *a, **kw: None
     try:
-        return P.fetch_new_review_ids("G1", set())
+        return P.fetch_new_review_ids("G1", existing or set())
     finally:
         P.cf_request_with_retries = orig_req
         P.time.sleep = orig_sleep
+
+
+ROWS = [{"reviewId": 1}, {"reviewId": 2}]
 
 
 def test_status_all_blocked():
@@ -321,8 +362,7 @@ def test_status_all_blocked():
 
 
 def test_status_partial_block():
-    rows = [{"reviewId": 1}, {"reviewId": 2}]
-    ids = _fetch_with([FakeRes(429), FakeRes(200, rows), FakeRes(200, rows)])
+    ids = _fetch_with([FakeRes(429), FakeRes(200, ROWS), FakeRes(200, ROWS)])
     assert P._LAST_FETCH_BLOCKED is False      # 전멸이 아니라서 안 잡힌다
     assert P._LAST_FETCH_STATUS["blocked_sorts"] == 1
     assert P._LAST_FETCH_STATUS["ok_sorts"] == 2
@@ -330,35 +370,78 @@ def test_status_partial_block():
     assert sorted(ids) == [1, 2]
 
 
-def test_status_cut_mid_pagination():
-    """첫 페이지는 200, 다음 페이지에서 429. 차단으로는 안 세지만 받다 말았다."""
-    rows = [{"reviewId": 1}]
-    _fetch_with([FakeRes(200, rows, has_next=True), FakeRes(429),
-                 FakeRes(200, rows), FakeRes(200, rows)])
-    assert P._LAST_FETCH_BLOCKED is False
-    assert P._LAST_FETCH_STATUS["blocked_sorts"] == 0
-    assert P._LAST_FETCH_STATUS["cut_sorts"] == 1
-    assert P._LAST_FETCH_STATUS["ok_sorts"] == 3
-
-
-def test_status_soft_block():
+def test_status_valid_empty_is_a_real_answer():
+    """봉투가 멀쩡한 빈 목록은 '리뷰가 없다'는 답이다. 차단이 아니다."""
     _fetch_with([FakeRes(200, [])] * 3)
     assert P._LAST_FETCH_BLOCKED is False
     assert P._LAST_FETCH_STATUS == {"sorts": 3, "ok_sorts": 3, "blocked_sorts": 0,
                                     "cut_sorts": 0, "rows_seen": 0}
 
 
+def test_status_error_json_is_blocked():
+    """200 인데 리뷰 응답이 아니다. 예전엔 '리뷰 없음'으로 읽혀 도장이 찍혔다."""
+    err = {"status": "ERROR", "message": "일시적인 오류입니다"}
+    _fetch_with([FakeRes(200, body=err)] * 3)
+    assert P._LAST_FETCH_BLOCKED is True
+    assert P._LAST_FETCH_STATUS["blocked_sorts"] == 3
+    assert P._LAST_FETCH_STATUS["ok_sorts"] == 0
+
+
+def test_status_null_data_is_blocked():
+    _fetch_with([FakeRes(200, body={"data": None})] * 3)
+    assert P._LAST_FETCH_BLOCKED is True
+    assert P._LAST_FETCH_STATUS["blocked_sorts"] == 3
+
+
+def test_status_non_json_body_is_blocked_not_raised():
+    """차단 페이지(HTML)는 json() 에서 터진다. 예전엔 예외가 그대로 올라가
+    run 이 traceback 으로 죽었다 — 차단 종료 코드도 요약도 안 남았다."""
+    ids = _fetch_with([FakeRes(200, raises=ValueError("Expecting value")) ] * 3)
+    assert ids == []
+    assert P._LAST_FETCH_BLOCKED is True
+    assert P._LAST_FETCH_STATUS["blocked_sorts"] == 3
+
+
+def test_status_rows_without_review_id_is_blocked():
+    """리뷰처럼 생기지 않은 행만 왔다. 리뷰 응답이 아니다."""
+    _fetch_with([FakeRes(200, [{"msg": "blocked"}])] * 3)
+    assert P._LAST_FETCH_BLOCKED is True
+    assert P._LAST_FETCH_STATUS["blocked_sorts"] == 3
+
+
+def test_status_mixed_rows_keep_the_valid_ones():
+    rows = [{"reviewId": 11}, {"noid": True}]
+    ids = _fetch_with([FakeRes(200, rows)] * 3)
+    assert ids == [11]
+    assert P._LAST_FETCH_STATUS["blocked_sorts"] == 0
+    assert P._LAST_FETCH_STATUS["cut_sorts"] == 0
+    assert P._LAST_FETCH_STATUS["rows_seen"] == 3
+
+
+def test_status_empty_page_in_the_middle_is_cut():
+    """더 있다더니(hasNext=true) 다음 페이지가 비어서 왔다. 다 본 게 아니다."""
+    ids = _fetch_with([FakeRes(200, [{"reviewId": 1}], has_next=True),
+                       FakeRes(200, []),
+                       FakeRes(200, ROWS),
+                       FakeRes(200, ROWS)])
+    assert P._LAST_FETCH_BLOCKED is False
+    assert P._LAST_FETCH_STATUS["cut_sorts"] == 1
+    assert P._LAST_FETCH_STATUS["blocked_sorts"] == 0
+    assert sorted(ids) == [1, 2]
+
+
+def test_status_cut_mid_pagination():
+    """첫 페이지는 200, 다음 페이지에서 429. 차단으로는 안 세지만 받다 말았다."""
+    _fetch_with([FakeRes(200, [{"reviewId": 1}], has_next=True), FakeRes(429),
+                 FakeRes(200, ROWS), FakeRes(200, ROWS)])
+    assert P._LAST_FETCH_BLOCKED is False
+    assert P._LAST_FETCH_STATUS["blocked_sorts"] == 0
+    assert P._LAST_FETCH_STATUS["cut_sorts"] == 1
+    assert P._LAST_FETCH_STATUS["ok_sorts"] == 3
+
+
 def test_status_no_new_but_rows_came():
-    rows = [{"reviewId": 7}]
-    seq = iter([FakeRes(200, rows)] * 3)
-    orig_req, orig_sleep = P.cf_request_with_retries, P.time.sleep
-    P.cf_request_with_retries = lambda *a, **kw: next(seq)
-    P.time.sleep = lambda *a, **kw: None
-    try:
-        ids = P.fetch_new_review_ids("G1", {7})   # 이미 가진 리뷰
-    finally:
-        P.cf_request_with_retries = orig_req
-        P.time.sleep = orig_sleep
+    ids = _fetch_with([FakeRes(200, [{"reviewId": 7}])] * 3, existing={7})
     assert ids == []
     assert P._LAST_FETCH_STATUS["rows_seen"] == 3   # 행은 왔다
     assert P._LAST_FETCH_STATUS["blocked_sorts"] == 0
