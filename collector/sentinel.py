@@ -49,6 +49,45 @@ class Check:
 # threshold는 "이 정도도 안 나오면 확실히 고장"인 보수적 하한으로 잡는다.
 # 정상치의 절반 수준 → 자연 변동으로 인한 거짓 경보를 피한다.
 
+# ── 랭킹 수집이 성한 날만 센다 ───────────────────────────
+# 2026-12-29 에 올리브영 403 으로 하루 24시각 중 5시각밖에 못 받았다. 그 상태로
+# 이탈·급락을 그대로 재면 '상품이 빠졌다'가 아니라 '우리가 못 봤다'를 울린다 —
+# 그날 아쿠아티카 쿨링 썬스크린이 딱 한 시각에만 잡혀 "64위 → 100위 급락"으로
+# 올라왔다. 표본 1개짜리였다. 반대로 같은 날 '어드밴스드 클리어 썬스크린 이탈'은
+# 진짜였다(12/25~28 은 수집이 90% 정상이었는데도 9시각 → 1~5시각으로 빠졌다).
+# 그래서 수집을 끊는 게 아니라, 못 믿을 날의 판정만 보류한다.
+#
+# 시각 수만 세면 안 된다. 12-29 에는 9시각이 '있었'지만 대부분 카테고리 8개 중
+# 2~4개뿐이었다. 그래서 카테고리 6개 이상 받은 '온전한 시각'만 센다.
+# 오늘은 아직 안 끝났으니 24 와 비교할 수 없다 — 지금까지 흐른 시간(span) 중
+# 몇 %를 온전히 받았는지로 본다. 4시간은 지나야 판정한다.
+MIN_FULL_HOURS = 18     # 지난 날 기준. 정상 24, 막히던 12/25~28 에도 21~22 였다.
+MIN_CATS_PER_HOUR = 6   # 카테고리 8개 중
+TODAY_RATIO = 0.75      # 오늘은 흐른 시간의 75% 이상
+
+# 창(window)만 바꿔 끼워 쓴다. 이탈은 45일, 급락은 이틀이면 된다.
+_GATE = """hr AS (
+                 SELECT rank_date, rank_hour, COUNT(DISTINCT category_name) AS cats
+                 FROM market_rankings
+                 WHERE rank_date > CURRENT_DATE - %d
+                 GROUP BY rank_date, rank_hour
+               ), cov AS (
+                 SELECT rank_date,
+                        COUNT(*) FILTER (WHERE cats >= %d) AS full_hrs,
+                        MAX(rank_hour) - MIN(rank_hour) + 1 AS span
+                 FROM hr GROUP BY rank_date
+               ), good_day AS (
+                 SELECT rank_date FROM cov
+                 WHERE (rank_date < CURRENT_DATE AND full_hrs >= %d)
+                    OR (rank_date = CURRENT_DATE AND span >= 4
+                        AND full_hrs >= span * %s)
+               )"""
+
+
+def _gate(window_days: int) -> str:
+    return _GATE % (window_days, MIN_CATS_PER_HOUR, MIN_FULL_HOURS, TODAY_RATIO)
+
+
 CHECKS: list[Check] = [
     # ── 랭킹 ──
     Check(
@@ -98,10 +137,15 @@ CHECKS: list[Check] = [
         # 같은 날 실측으로 문턱값을 골랐다 — 6스냅/10일은 조용하지만 진짜 하락
         # (아쿠아티카 쿨링 썬스크린: 10월 일평균 5.9스냅샷·69위 → 11월 2.8스냅샷·85위)
         # 까지 놓쳤고, 6스냅/6일은 그것만 남기고 노이즈 6건을 걷어냈다.
-        sql="""WITH solid AS (
+        #
+        # 공백은 달력 날짜가 아니라 '제대로 수집된 날' 로 센다. 수집이 막힌 날을
+        # 날짜로 세면, 사흘 막히는 것만으로 안정 랭커 전부가 이탈로 울린다.
+        # 막혀 있는 동안 gap_days 는 멈춰 있다가 수집이 돌아오면 다시 흐른다.
+        sql=f"""WITH {_gate(45)}, solid AS (
                  SELECT mr.goods_no, mr.rank_date
                  FROM market_rankings mr
                  JOIN products p ON p.goods_no = mr.goods_no
+                 JOIN good_day g ON g.rank_date = mr.rank_date
                  WHERE p.is_competitor = false
                  GROUP BY mr.goods_no, mr.rank_date
                  HAVING COUNT(*) >= 6
@@ -110,16 +154,20 @@ CHECKS: list[Check] = [
                         COUNT(*) FILTER (WHERE rank_date > CURRENT_DATE - 40) AS solid_days
                  FROM solid
                  GROUP BY goods_no
+               ), gap AS (
+                 SELECT ls.*,
+                        (SELECT COUNT(*) FROM good_day g WHERE g.rank_date > ls.d) AS gap_days
+                 FROM last_seen ls
                )
-               SELECT COUNT(*) FROM last_seen
-               WHERE d <= CURRENT_DATE - 3 AND d >= CURRENT_DATE - 10
-                 AND solid_days >= 6""",
+               SELECT COUNT(*) FROM gap
+               WHERE gap_days BETWEEN 3 AND 10 AND solid_days >= 6""",
         threshold=0, mode='max', unit='개',
         hint='랭킹에 꾸준히(하루 6시간+) 머물다 빠진 자사 상품. 단종이면 무시, 아니면 노출·가격·리뷰를 보라',
-        detail_sql=r"""WITH solid AS (
+        detail_sql=rf"""WITH {_gate(45)}, solid AS (
                         SELECT mr.goods_no, mr.rank_date
                         FROM market_rankings mr
                         JOIN products p ON p.goods_no = mr.goods_no
+                        JOIN good_day g ON g.rank_date = mr.rank_date
                         WHERE p.is_competitor = false
                         GROUP BY mr.goods_no, mr.rank_date
                         HAVING COUNT(*) >= 6
@@ -128,24 +176,33 @@ CHECKS: list[Check] = [
                                COUNT(*) FILTER (WHERE rank_date > CURRENT_DATE - 40) AS solid_days
                         FROM solid
                         GROUP BY goods_no
+                      ), gap AS (
+                        SELECT ls.*,
+                               (SELECT COUNT(*) FROM good_day g WHERE g.rank_date > ls.d) AS gap_days
+                        FROM last_seen ls
                       )
-                      SELECT (CURRENT_DATE - ls.d)::text || '일째 (40일 중 '
-                             || ls.solid_days::text || '일 체류)',
+                      SELECT gap.gap_days::text || '일째 (수집된 날 기준, 마지막 '
+                             || gap.d::text || ') · 40일 중 '
+                             || gap.solid_days::text || '일 체류',
                              LEFT(REGEXP_REPLACE(p.goods_name, '\[[^]]*\]', '', 'g'), 32)
-                      FROM last_seen ls JOIN products p ON p.goods_no = ls.goods_no
-                      WHERE ls.d <= CURRENT_DATE - 3 AND ls.d >= CURRENT_DATE - 10
-                        AND ls.solid_days >= 6
-                      ORDER BY ls.d""",
+                      FROM gap JOIN products p ON p.goods_no = gap.goods_no
+                      WHERE gap.gap_days BETWEEN 3 AND 10 AND gap.solid_days >= 6
+                      ORDER BY gap.d""",
     ),
     Check(
         stage='rank', label='자사 순위 급락',
         # 30계단을 기준으로 잡은 건 실측 때문이다. 최근 30일 기준 하루
         # 20계단+ 0~2건 / 30계단+ 0~2건 / 50계단+ 0~1건.
         # 20은 잦아 묻히고 50은 드물어 놓친다.
-        sql="""WITH best AS (
+        #
+        # 어제나 오늘 둘 중 하나라도 수집이 성치 않으면 아예 비교하지 않는다.
+        # 최고순위는 그날 받은 스냅샷 중 제일 좋은 것이라, 표본이 줄면 반드시
+        # 나빠 보인다. 안 받은 것과 밀린 것을 구별할 방법이 없다.
+        sql=f"""WITH {_gate(2)}, best AS (
                  SELECT mr.goods_no, mr.rank_date, MIN(mr.rank_position) AS r
                  FROM market_rankings mr
                  JOIN products p ON p.goods_no = mr.goods_no
+                 JOIN good_day g ON g.rank_date = mr.rank_date
                  WHERE p.is_competitor = false
                    AND mr.rank_date >= CURRENT_DATE - 1
                  GROUP BY mr.goods_no, mr.rank_date
@@ -156,10 +213,11 @@ CHECKS: list[Check] = [
                WHERE t.rank_date = CURRENT_DATE AND t.r - y.r >= 30""",
         threshold=0, mode='max', unit='개',
         hint='전일 대비 최고순위가 30계단 이상 밀린 자사 상품. 경쟁사 기획전·가격 변동을 먼저 보라',
-        detail_sql=r"""WITH best AS (
+        detail_sql=rf"""WITH {_gate(2)}, best AS (
                         SELECT mr.goods_no, mr.rank_date, MIN(mr.rank_position) AS r
                         FROM market_rankings mr
                         JOIN products p ON p.goods_no = mr.goods_no
+                        JOIN good_day g ON g.rank_date = mr.rank_date
                         WHERE p.is_competitor = false AND mr.rank_date >= CURRENT_DATE - 1
                         GROUP BY mr.goods_no, mr.rank_date
                       )

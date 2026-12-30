@@ -6,7 +6,7 @@
 ④(덤프 시작)는 위시켓이 한다 — 우리가 이관 슬랙방에 "①~③ 완료"를 남겨야 시작한다.
 
 왜 스크립트인가:
-  멈출 작업이 24개다. 손으로 끄면 반드시 빠뜨리고, 빠뜨린 하나가 덤프 도중에
+  멈출 작업이 26개다. 손으로 끄면 반드시 빠뜨리고, 빠뜨린 하나가 덤프 도중에
   DB 에 쓰면 행 수 대사가 틀어진다. 되돌릴 때 '원래 켜져 있던 게 뭐였는지'도
   기억에 맡길 수 없어서 끄기 전 상태를 파일로 남긴다.
 
@@ -48,7 +48,11 @@ $REPO = Split-Path $PSScriptRoot -Parent
 
 $STATE = "$LOG_DIR\cutover_state.json"
 
-# 2026-12-02 실측, 24개. 작업이 늘거나 줄면 여기를 고친다.
+# 지금 26개. 작업이 늘거나 줄면 여기와 위의 '멈출 작업이 N개' 를 같이 고친다.
+# 세어 보지 않고 쓴 숫자는 금방 어긋난다 — 처음 적힌 '24개' 는 그때도 목록이
+# 23개였고, 뒤에 OY_IngredientCollector·OY_CompetitorRefresh 가 붙어 25개가
+# 되도록 그대로 남아 있었다. 2026-12-29 에 OY_CompetitorCollect 가 늘었다.
+# 목록에서 빠진 건 아래 $strays 대조가 잡아 준다. 이 숫자는 사람이 읽는 용도다.
 #
 # ⚠️ 이름이 OY_ 로 시작하지 않는 것도 우리 것이다.
 #    CP_*(쿠팡 8개)·Naver_*(2개) 는 작업 이름만 다를 뿐
@@ -75,8 +79,12 @@ $TASKS = @(
   "Naver_Collector_AM", "Naver_Collector_PM",
   # ── 전성분 1개 — collector.ingredient_collector
   "OY_IngredientCollector",
-  # ── 경쟁사 1개 — competitor_pipeline + summarizer(--mode competitors)
-  "OY_CompetitorRefresh"
+  # ── 경쟁사 2개
+  #    Refresh(토) 는 summarizer(--mode competitors) 만 돌린다. 올리브영은
+  #    안 건드리지만 DB 에 쓰므로 컷오버엔 멈춰야 한다.
+  #    Collect(평일 20:30) 가 competitor_pipeline 을 맡는다 — 2026-12-29 에
+  #    토요일 한 번을 평일 다섯 번으로 쪼개면서 생겼다.
+  "OY_CompetitorRefresh", "OY_CompetitorCollect"
 )
 
 # 우리 작업이지만 DB 를 건드리지 않아 멈출 이유가 없는 것들.

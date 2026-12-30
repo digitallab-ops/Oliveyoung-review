@@ -50,8 +50,12 @@ try {
     if (-not $skipPipeline) {
         Invoke-Collector -module "collector.pipeline"   -label "Pipeline"      -timeoutMin 36 -sentinelStage "review"
     }
-    # 순위 수집은 가볍고(5분) 자주 돌수록 좋아서 건너뛰지 않는다.
-    Invoke-Collector -module "collector.rank_collector" -label "RankCollector" -timeoutMin 5  -sentinelStage "rank"
+    # 순위 수집은 가볍고 자주 돌수록 좋아서 건너뛰지 않는다.
+    # 제한이 5분이었는데 실측이 3분 30초라 여유가 90초뿐이었고, 매시 :10 의
+    # OY_RankCollector 와 겹치면 서로 느려져 12-02 07:10, 12-10 16:00 에 터졌다.
+    # 겹치는 건 _common.ps1 의 모듈 자물쇠가 막는다. 여기서는 여유만 넓힌다.
+    # 이 작업(OY_ReviewCollector)의 한도가 45분이라 36+8=44 까지만 쓸 수 있다.
+    Invoke-Collector -module "collector.rank_collector" -label "RankCollector" -timeoutMin 8  -sentinelStage "rank"
 } catch {
     Write-Host "FATAL: $_"
     $global:OY_FAILED = [int]$global:OY_FAILED + 1

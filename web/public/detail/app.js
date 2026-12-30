@@ -67,7 +67,10 @@ S = fresh();
 // 1단계: 유형 칩
 function drawTypes(){
   $('typeChips').innerHTML = Object.keys(TYPES).map(function(k){
-    var t = TYPES[k], lab = k === '전체' ? '아직 미정' : t.label;
+    // '아직 미정'이라고 적어 놨더니 '분류가 안 끝난 상품이 324개 밀려 있다'로
+    // 읽혔다. 그런 뜻이 아니다 — 유형을 안 고를 때 쓰는 '전체 평균' 선택지이고,
+    // 324 는 다른 칩과 똑같이 그 기준으로 분석한 상세페이지 수(표본)다.
+    var t = TYPES[k], lab = k === '전체' ? '유형 무관 (전체 평균)' : t.label;
     return '<label class="chip"><input type="radio" name="ptype" value="' + esc(k) + '"' +
       (S.type === k ? ' checked' : '') + '>' + esc(lab) + ' <small>' + t.nProd + '</small></label>';
   }).join('');
@@ -136,7 +139,7 @@ function total(){ return Math.round(cur.slots.reduce(function(a,s){ return a + s
 // ── 그리기 ──
 function drawSummary(){
   var f = form(), nFlag = cur.slots.filter(function(s){ return s.flag; }).length;
-  var tlab = S.type === '전체' ? '유형 미정(전체 평균)' : cur.T.label;
+  var tlab = S.type === '전체' ? '유형 무관 (전체 평균)' : cur.T.label;
   $('sumt').innerHTML = '<b>' + esc(f.name) + '</b><br>' + esc(tlab) + ' ' + cur.T.nProd +
     '개를 참고한 구성 · <b style="font-size:inherit">' + cur.slots.length + '칸</b>, 이미지 약 ' + total() + '컷 분량 ' +
     (nFlag ? '<span class="pill w">자료 확인 필요 ' + nFlag + '칸</span>'
