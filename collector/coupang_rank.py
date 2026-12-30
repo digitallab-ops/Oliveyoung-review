@@ -20,24 +20,31 @@ from db.coupang_schema import get_conn, init_db
 BRAND_QUERY = os.getenv('COUPANG_BRAND', '셀퓨전씨')
 OUR_IDENTIFIERS = [BRAND_QUERY, "cellfusionc", "cell fusion c"]
 
-# 수집 시작 시 DB에서 로드한 자사 product_id 집합 (정확도 우선 체크)
-_our_product_ids: set = set()
+# 자사 판정은 상품명 문자열 하나로만 한다.
+#
+# 한때 여기서 DB 를 먼저 읽었다 — `SELECT product_id FROM products WHERE
+# is_ours = TRUE`. 쿠팡 쪽 products 에는 is_ours 컬럼이 없어서(db/
+# coupang_schema.py) 매 실행 UndefinedColumn 으로 죽었고 except 가 삼켜서
+# 2026-12 한 달(96 run) 내내 '자사 등록 상품 0개 로드'만 찍혔다.
+#
+# 되살리지 않는다. 쿠팡에는 자사 상품을 알려주는 원천이 따로 없다. products
+# 자체가 search_rankings/category_rankings 의 is_ours 행에서 만들어지고
+# (collector/coupang_pipeline.py), 그 is_ours 는 아래 _is_ours 가 찍은 값이다.
+# 무엇을 읽어 오든 결국 상품명 매칭 결과를 한 바퀴 돌려 다시 읽는 것이라
+# 새로 아는 사실이 0 이고, 오히려 한 번 들어온 오탐이 자기가 찍은 값을
+# 근거로 매 실행 되살아난다(쿠팡 product_id 는 판매자가 같은 자리에 다른
+# 상품을 올리면 재활용된다).
+#
+# 못 메우는 구멍은 그대로 남는다: 상품명에 브랜드가 안 들어간 자사 상품
+# (기획세트·재판매 표기)은 못 잡는다. 그건 사람이 등록한 product_id 목록이
+# 있어야 풀린다 — 그 목록이 생기면 그때 여기서 읽으면 된다.
 
 
-def _is_ours(product_id: str, product_name: str) -> bool:
-    if product_id and product_id in _our_product_ids:
-        return True
-    name_l = product_name.lower()
+def _is_ours(product_name: str | None) -> bool:
+    """상품명만 보고 자사인지."""
+    name_l = (product_name or '').lower()
     return any(kw.lower() in name_l for kw in OUR_IDENTIFIERS)
 
-
-def _load_our_product_ids(conn) -> set:
-    try:
-        with conn.cursor() as cur:
-            cur.execute("SELECT product_id FROM products WHERE is_ours = TRUE")
-            return {r['product_id'] for r in cur.fetchall()}
-    except Exception:
-        return set()
 
 SEARCH_KEYWORDS = [
     '셀퓨전씨',
@@ -310,7 +317,7 @@ def fetch_search_ranking(driver: uc.Chrome, keyword: str) -> list[dict]:
 
                 name_el = item.select_one('[class*="productNameV2"], [class*="name"]')
                 product_name = name_el.get_text(strip=True) if name_el else ''
-                ours = _is_ours(product_id, product_name)
+                ours = _is_ours(product_name)
 
                 _stash_snapshot(item, href, product_id, product_name, ours, rating_idx)
 
@@ -374,7 +381,7 @@ def fetch_category_ranking(driver: uc.Chrome, cat_name: str, cat_id: str) -> lis
 
                 name_el = item.select_one('[class*="productNameV2"], [class*="name"]')
                 product_name = name_el.get_text(strip=True) if name_el else ''
-                ours = _is_ours(product_id, product_name)
+                ours = _is_ours(product_name)
 
                 _stash_snapshot(item, href, product_id, product_name, ours, rating_idx)
 
@@ -416,7 +423,6 @@ def _is_cat_unchanged(cur, cat_name: str, ranking: list[dict]) -> bool:
 
 
 def run():
-    global _our_product_ids
     rank_hour = datetime.now(timezone.utc).hour
     today = date.today()
     print(f"=== 쿠팡 순위 수집 ({today} UTC {rank_hour:02d}시) ===\n")
@@ -427,8 +433,6 @@ def run():
 
     try:
         init_db(conn=conn)
-        _our_product_ids = _load_our_product_ids(conn)
-        print(f"  자사 등록 상품 {len(_our_product_ids)}개 로드")
         driver = _init_driver()
 
         # ── 검색 순위 ──────────────────────────────
