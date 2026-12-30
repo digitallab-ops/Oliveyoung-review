@@ -15,6 +15,7 @@ import sys
 import re
 import time
 import json
+import random
 import urllib.request
 from datetime import date
 
@@ -24,6 +25,44 @@ try:
 except ImportError:
     import requests as cf_requests
     _USE_CFFI = False
+
+# 흉내낼 브라우저 지문. 하나로 고정하면 그게 막히는 날 통째로 멈춘다.
+# pipeline.py 가 2026-10-22 에 실측해 둔 목록과 같다:
+#   chrome120 403 · chrome124 403 · chrome131 403
+#   chrome133a 200 · chrome136 200 · safari18_0 200 · firefox135 200
+# 리뷰(pipeline)는 그때, 랭킹(rank_collector)은 2026-12-29 에 고쳤는데
+# 프로모만 chrome124 에 남아 있었다 — 실측에서 이미 403 으로 나온 지문이다.
+# 2026-12-30 08:00·09:10 두 번 다 워밍업·올영픽이 전부 403 이라 0건이었다.
+# 그날 재실측: chrome124 403 / chrome136 200 (워밍업·올영픽 모두).
+_IMPERSONATE_CHAIN = ["chrome136", "chrome133a", "firefox135", "safari18_0"]
+_imp_idx = 0
+
+
+def _impersonate():
+    """지금 쓸 지문. curl_cffi 가 없으면 None — 평범한 requests 로 간다."""
+    if not _USE_CFFI:
+        return None
+    return _IMPERSONATE_CHAIN[_imp_idx % len(_IMPERSONATE_CHAIN)]
+
+
+def rotate_impersonate():
+    """막혔을 때 다음 지문으로 바꾼다."""
+    global _imp_idx
+    _imp_idx += 1
+    return _impersonate()
+
+
+class FetchError(Exception):
+    """요청이 실패했다.
+
+    '목록의 끝' 과 반드시 구별해야 한다. 빈 리스트로 돌려주면 페이지네이션이
+    그걸 끝으로 읽고, 2페이지가 500 인 날 1페이지 10개가 그날 전부인 것처럼
+    저장된다 — 26개짜리 정상 스냅샷이 10개로 덮인다.
+    """
+
+
+class Blocked(FetchError):
+    """사이트가 막았다(403). 같은 지문으로 다시 때려야 소용없다."""
 
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
@@ -89,12 +128,36 @@ BASE_HEADERS = {
     'Accept': 'text/html,application/xhtml+xml,*/*;q=0.9',
 }
 
+# curl_cffi 는 impersonate 지문에 맞는 User-Agent·sec-ch-ua 를 알아서 붙인다.
+# 위 BASE_HEADERS 를 그대로 넘기면 그걸 덮어써서, TLS 지문은 chrome124 인데
+# 헤더는 "나 Chrome/148 이야" 라고 말하는 꼴이 된다. 평범한 요청보다 더 수상하다.
+# 지문을 쓸 때는 지문과 무관한 것만 넘기고 나머지는 curl_cffi 에 맡긴다.
+# BASE_HEADERS 는 curl_cffi 가 없는 환경용으로 남겨 둔다 — 그땐 우리가
+# User-Agent 를 안 주면 python-requests 라고 광고하게 된다.
+_SITE_HEADERS = {
+    'Accept-Language': 'ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7',
+}
+
+
+def _headers(extra: dict | None = None) -> dict:
+    h = dict(_SITE_HEADERS) if _USE_CFFI else dict(BASE_HEADERS)
+    if extra:
+        h.update(extra)
+    return h
+
 # 올영픽 — 매월 기획전 교체. dispCatNo를 이벤트 목록에서 자동 탐색
 OLIVEPICK_URL = 'https://www.oliveyoung.co.kr/store/planshop/getPlanShopDetail.do'
 # fallback — 자동 탐색(fetch_olivepick_catno)이 실패했을 때만 쓴다.
 # 올영픽은 기획전이 바뀔 때마다 dispCatNo 가 바뀌므로 이 값은 반드시 낡는다.
 # 바뀌면 수집기가 슬랙으로 알려 주니 그때 갱신한다.
-OLIVEPICK_CAT = '500000100019B98'  # 2026-11 기획전 (이전: 5000001000199QH, 2026-09)
+# 2026-12-30 확인: 낡은 500000100019B98 은 200 을 주면서 상품이 0개인 빈 페이지다.
+# 자동 탐색이 막히면(그날 403 으로 막혔다) 폴백마저 0건이라 수집이 통째로 빈다.
+OLIVEPICK_CAT = '500000100019BUL'  # 2026-12 기획전 (이전: 500000100019B98, 2026-11)
+# 이 폴백이 유효한 달. 달이 바뀌면 같은 dispCatNo 는 '지난달 기획전' 이다 —
+# 살아 있으면 200 에 상품도 꽉 차서, 지난달 올영픽을 오늘 것으로 저장하고도
+# 수집량 점검을 통과한다(0건이 아니니까). 2026-08~09 올영픽 두 달 공백이
+# 이 모양이었다. 달이 다르면 폴백을 아예 쓰지 않고 실패로 끝낸다.
+OLIVEPICK_CAT_MONTH = '2026-12'
 
 EVENT_LIST_URL = 'https://www.oliveyoung.co.kr/store/main/getEventList.do'
 OLIVEPICK_EVT_KEYWORDS = ['올영PICK', '올영픽', 'OLIVEYOUNG PICK']
@@ -107,19 +170,77 @@ HOTDEAL_CONDITIONS = [
     ('today_deal', '오늘의 특가', '02'),
 ]
 MAX_PAGES = 15
+# '목록의 끝' 응답의 본문 크기 상한. 2026-12-30 실측:
+#   p1~p3 정상 11,000~20,000바이트 · p4(끝) 39바이트 · 차단 본문 약 48,000바이트
+# 끝은 39바이트뿐이라 여유를 둬도 정상·차단 어느 쪽과도 안 겹친다.
+HOTDEAL_EMPTY_MAX_BYTES = 500
 
 
 def make_session():
+    """지금 지문으로 새 세션을 연다.
+
+    curl_cffi 의 impersonate 는 세션을 만들 때 고정된다. 지문을 바꿨으면
+    세션도 새로 열어야 한다 — 기존 세션에 다음 지문을 끼울 방법은 없다.
+    """
     if _USE_CFFI:
-        return cf_requests.Session(impersonate='chrome124')
+        return cf_requests.Session(impersonate=_impersonate())
     return cf_requests.Session()
+
+
+def warm_session(session) -> bool:
+    """오특 메인을 한 번 방문해 세션 쿠키를 받는다.
+
+    False 는 '막혔다'는 뜻이다. 이 함수가 막히면 오특은 건너뛰지만 올영픽은
+    계속 간다 — 12/23·12/26·12/27 처럼 워밍업만 막히고 올영픽은 169개를
+    정상 수집한 날이 실제로 있었다.
+    """
+    imp = _impersonate() or '없음'
+    try:
+        r = session.get(HOTDEAL_MAIN_URL, headers=_headers(), timeout=20)
+        if r.status_code != 200:
+            print(f'  세션 워밍업 차단 — 오특 메인 HTTP {r.status_code} (지문 {imp})')
+            return False
+        n_cookies = len(dict(getattr(session, 'cookies', None) or {}))
+        print(f'  세션 워밍업 완료 (쿠키 {n_cookies}개, 지문 {imp})')
+        return True
+    except Exception as e:
+        print(f'  세션 워밍업 실패 (지문 {imp}): {e}')
+        return False
+
+
+def warm_session_retry():
+    """막히면 지문을 바꿔 가며 다시 깨운다. (세션, 성공여부) 를 돌려준다."""
+    tries = len(_IMPERSONATE_CHAIN) if _USE_CFFI else 1
+    session = make_session()
+    for i in range(tries):
+        if warm_session(session):
+            return session, True
+        if i < tries - 1:
+            nxt = rotate_impersonate()
+            print(f'    → 지문을 {nxt} 로 바꿔 다시 깨운다 ({i + 2}/{tries})')
+            time.sleep(random.uniform(5, 12))
+            session = make_session()
+    print('  세션 워밍업 전부 실패 — 지문 체인이 통째로 막혔다')
+    return session, False
+
+
+def rewarm_after_block():
+    """막힌 지문을 버리고 다음 지문으로 세션을 다시 깬다."""
+    nxt = rotate_impersonate() or '없음'
+    print(f'    → 지문을 {nxt} 로 바꿔 세션을 다시 깬다')
+    time.sleep(random.uniform(5, 12))
+    return warm_session_retry()
 
 
 def fetch_olivepick_catno(session) -> str | None:
     """이벤트 목록에서 올영픽 dispCatNo 동적 탐색"""
     try:
-        r = session.get(EVENT_LIST_URL, headers=BASE_HEADERS, timeout=20)
+        r = session.get(EVENT_LIST_URL, headers=_headers(), timeout=20)
         if r.status_code != 200:
+            # 상태 코드를 삼키면 '자동 탐색 실패' 가 막힌 건지 이벤트 목록이
+            # 바뀐 건지 로그만 보고는 구별할 수 없다. 2026-12-30 이 그랬다.
+            print(f'  올영픽 자동 탐색 HTTP {r.status_code} '
+                  f'(지문 {_impersonate() or "없음"})')
             return None
         soup = BeautifulSoup(r.text, 'html.parser')
         for li in soup.find_all('li'):
@@ -140,8 +261,10 @@ def fetch_olivepick_catno(session) -> str | None:
 def fetch_brand_events(session) -> list[dict]:
     """이벤트 목록에서 셀퓨전씨 관련 이벤트 탐색"""
     try:
-        r = session.get(EVENT_LIST_URL, headers=BASE_HEADERS, timeout=20)
+        r = session.get(EVENT_LIST_URL, headers=_headers(), timeout=20)
         if r.status_code != 200:
+            print(f'  브랜드 이벤트 탐색 HTTP {r.status_code} '
+                  f'(지문 {_impersonate() or "없음"})')
             return []
         soup = BeautifulSoup(r.text, 'html.parser')
         results = []
@@ -196,11 +319,15 @@ def fetch_olivepick(session, catno: str = OLIVEPICK_CAT) -> list[dict]:
     r = session.get(
         OLIVEPICK_URL,
         params={'dispCatNo': catno},
-        headers=BASE_HEADERS,
+        headers=_headers(),
         timeout=20,
     )
+    if r.status_code == 403:
+        # 403 은 '이 지문이 막혔다'는 뜻이다. 같은 조건으로 다시 때려야 소용없다.
+        # 호출한 쪽이 지문을 바꿔 세션을 다시 깨고 한 번 더 시도한다.
+        raise Blocked(f'올영픽 HTTP 403 (지문 {_impersonate() or "없음"})')
     if r.status_code != 200:
-        print(f'  올영픽 HTTP {r.status_code}')
+        print(f'  올영픽 HTTP {r.status_code} (지문 {_impersonate() or "없음"})')
         return []
 
     soup = BeautifulSoup(r.text, 'html.parser')
@@ -250,15 +377,17 @@ def fetch_hotdeal_page(session, today_str: str, flt_condition: str, page_idx: in
         'fltDispCatNo': '',
         'prdSort': 'rank',
     }
-    headers = {
-        **BASE_HEADERS,
+    headers = _headers({
         'Referer': HOTDEAL_MAIN_URL,
         'X-Requested-With': 'XMLHttpRequest',
         'Accept': '*/*',
-    }
+    })
     r = session.get(HOTDEAL_AJAX_URL, params=params, headers=headers, timeout=15)
+    if r.status_code == 403:
+        raise Blocked(f'오특 HTTP 403 (p{page_idx}, 지문 {_impersonate() or "없음"})')
     if r.status_code != 200:
-        return []
+        # 빈 리스트로 돌려주면 안 된다. 호출하는 쪽이 '목록의 끝' 으로 읽는다.
+        raise FetchError(f'오특 HTTP {r.status_code} (p{page_idx})')
 
     # 오특은 data-impression 속성으로 파싱 (더 안정적)
     soup = BeautifulSoup(r.text, 'html.parser')
@@ -279,39 +408,89 @@ def fetch_hotdeal_page(session, today_str: str, flt_condition: str, page_idx: in
             link = li.select_one('a[href*="goodsNo"]')
             name = link.get('data-ref-goodsnm', '') if link else ''
         results.append({'goods_no': goods_no, 'name': name, 'category_name': None})
+
+    # 200 인데 상품이 0개다. 두 가지가 섞여 있어 반드시 구별해야 한다.
+    #   목록의 끝 — 본문이 거의 비어 있다(2026-12-30 실측: 39바이트).
+    #   차단 페이지 — 200 으로 내려오지만 본문이 크다(같은 날 403 본문 약 48KB).
+    # 구별 없이 빈 리스트를 돌려주면 호출하는 쪽이 둘 다 '끝' 으로 읽는다.
+    # 2페이지가 차단 페이지인 날, 1페이지 10개가 '오늘 전부' 로 확정돼
+    # 26개짜리 정상 스냅샷을 덮고 종료 코드까지 0 이 된다.
+    if not results and len(r.text.strip()) > HOTDEAL_EMPTY_MAX_BYTES:
+        raise FetchError(
+            f'오특 p{page_idx}: 200 인데 {len(r.text)}바이트에서 상품 0개 '
+            f'— 차단 페이지 의심 (지문 {_impersonate() or "없음"})')
     return results
 
 
-def fetch_all_hotdeal(session, today_str: str, flt_condition: str) -> list[dict]:
+def fetch_all_hotdeal(session, today_str: str, flt_condition: str) -> tuple[list[dict], bool]:
+    """(받은 것, 끝까지 받았는지) 를 돌려준다.
+
+    두 번째가 False 면 '이게 오늘 전부' 라고 말할 수 없다는 뜻이다. 저장하지
+    않고 비0 으로 끝낸다 — 2페이지가 403/500 인 날, 1페이지 10개로 26개짜리
+    정상 스냅샷을 덮게 된다. 섞어 넣는 것도 안 된다(같은 순위가 둘씩 생긴다).
+    """
     all_items = []
     for page in range(1, MAX_PAGES + 1):
-        items = fetch_hotdeal_page(session, today_str, flt_condition, page)
+        try:
+            items = fetch_hotdeal_page(session, today_str, flt_condition, page)
+        except FetchError as e:
+            # 중간에 끊겼으면 거기까지 받은 건 버리지 않는다. 다만 '완전하지
+            # 않다' 고 분명히 말한다. 한 건도 못 받았을 때만 위로 올려보낸다 —
+            # 그래야 (403 이면) 지문을 바꿔 다시 시도한다.
+            if all_items:
+                print(f'    {e} — 여기까지 {len(all_items)}개. 끝까지 못 받았다')
+                return all_items, False
+            raise
         if not items:
-            break
+            return all_items, True          # 목록의 끝
         all_items.extend(items)
         print(f'    p{page}: {len(items)}개')
         time.sleep(1)
-    return all_items
+
+    # MAX_PAGES 까지 꽉 찼다 — 뒤에 더 있을 수 있다. 정상은 20~30개(3페이지)라
+    # 여기까지 왔으면 이상한 날이다. 완전하다고 단정하지 않는다.
+    print(f'    경고: {MAX_PAGES}페이지를 다 채웠다 — 뒤가 더 있을 수 있다')
+    return all_items, False
 
 
 def save_items(conn, ptype: str, items: list[dict], our_goods: set, today: date):
-    with conn.cursor() as cur:
-        cur.execute(
-            'DELETE FROM promo_items WHERE promo_type = %s AND collected_at = %s',
-            (ptype, today)
-        )
-        for rank, item in enumerate(items, 1):
-            is_ours = item['goods_no'] in our_goods
-            cur.execute("""
-                INSERT INTO promo_items
-                    (promo_type, collected_at, rank_position, goods_no, goods_name, is_ours, category_name)
-                VALUES (%s, %s, %s, %s, %s, %s, %s)
-                ON CONFLICT (promo_type, collected_at, goods_no) DO UPDATE SET
-                    rank_position = EXCLUDED.rank_position,
-                    goods_name    = EXCLUDED.goods_name,
-                    is_ours       = EXCLUDED.is_ours,
-                    category_name = EXCLUDED.category_name
-            """, (ptype, today, rank, item['goods_no'], item['name'], is_ours, item.get('category_name')))
+    """그날 스냅샷을 통째로 갈아 끼운다.
+
+    끝까지 받은 것만 여기 온다. 일부만 받은 걸 섞어 넣지 않는다 — 기존 26개에
+    새 10개를 덮어쓰면 1~10위는 새 값, 11~26위는 옛 값이 남아 같은 순위가 둘씩
+    생긴다. 받다 만 건 아예 저장하지 않고 비0 으로 끝내는 쪽이 낫다.
+
+    autocommit 이면 DELETE 가 즉시 확정된다. 뒤이은 INSERT 가 중간에 터지면
+    그날 스냅샷이 사라진 채로 남고, 다시 받을 때까지 그 날짜는 빈 날이 된다.
+    한 트랜잭션으로 묶어 '전부 되거나 전부 안 되거나' 로 만든다.
+    (detail_page_analyzer.py 의 _save_sections 와 같은 방식이다.)
+    """
+    prev_autocommit = conn.autocommit
+    conn.autocommit = False
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                'DELETE FROM promo_items WHERE promo_type = %s AND collected_at = %s',
+                (ptype, today)
+            )
+            for rank, item in enumerate(items, 1):
+                is_ours = item['goods_no'] in our_goods
+                cur.execute("""
+                    INSERT INTO promo_items
+                        (promo_type, collected_at, rank_position, goods_no, goods_name, is_ours, category_name)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (promo_type, collected_at, goods_no) DO UPDATE SET
+                        rank_position = EXCLUDED.rank_position,
+                        goods_name    = EXCLUDED.goods_name,
+                        is_ours       = EXCLUDED.is_ours,
+                        category_name = EXCLUDED.category_name
+                """, (ptype, today, rank, item['goods_no'], item['name'], is_ours, item.get('category_name')))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.autocommit = prev_autocommit
 
     our_hits = [(i + 1, it) for i, it in enumerate(items) if it['goods_no'] in our_goods]
     if our_hits:
@@ -394,23 +573,24 @@ def run():
     today_str = today.strftime('%Y%m%d')
     print(f'=== 올리브영 프로모션 수집 ({today}) ===\n')
 
-    session = make_session()
-
-    # 세션 워밍업 (오특용 Cloudflare 쿠키 취득)
+    # 세션 워밍업 (오특용 Cloudflare 쿠키 취득). 막히면 지문을 바꿔 다시 깬다.
     print('세션 초기화...')
-    warmup_ok = False
-    try:
-        r = session.get(HOTDEAL_MAIN_URL, headers=BASE_HEADERS, timeout=20)
-        if r.status_code == 200:
-            warmup_ok = True
-            print('세션 OK\n')
-            time.sleep(2)
-        else:
-            print(f'세션 워밍업 실패 ({r.status_code}) — 오특 수집 건너뜀')
-            send_alert(f'[OY] 프로모 세션 차단 ({r.status_code})\n오늘의 특가 수집 불가 — 올영픽은 계속 진행합니다.')
-    except Exception as e:
-        print(f'세션 워밍업 오류: {e} — 오특 수집 건너뜀')
-        send_alert(f'[OY] 프로모 세션 오류\n{e}')
+    session, warmup_ok = warm_session_retry()
+    if warmup_ok:
+        time.sleep(2)
+    else:
+        print('세션 워밍업 실패 — 오특 수집 건너뜀')
+        send_alert(
+            f'[OY] 프로모 세션 차단 ({today})\n'
+            f'지문 {len(_IMPERSONATE_CHAIN)}개를 다 돌려도 막혔습니다.\n'
+            f'오늘의 특가 수집 불가 — 올영픽은 계속 진행합니다.'
+        )
+
+    # 어디가 어떻게 어긋났는지 run() 끝에서 종료 코드로 바꾼다.
+    blocked_parts: list[str] = []
+    empty_parts: list[str] = []
+    if not warmup_ok:
+        blocked_parts.append('세션 워밍업')
 
     conn = get_conn()
     conn.autocommit = True
@@ -437,18 +617,37 @@ def run():
                 )
             else:
                 print(f'  dispCatNo 확인: {detected_catno}')
-        else:
+        active_catno = detected_catno
+        if not detected_catno:
             # 조용히 넘어가면 안 된다. 폴백 dispCatNo 는 지난 기획전 것이라
             # 반드시 낡는다. 그게 아직 살아 있으면 '지난달 올영픽' 을 오늘 것으로
             # 수집하고도 수집량 점검은 통과한다 — 0건이 아니기 때문이다.
             # 2026-08~09 올영픽 두 달 공백이 이 모양이었다.
-            print(f'  자동 탐색 실패 — fallback: {OLIVEPICK_CAT}')
-            send_alert(
-                f'[올영픽] dispCatNo 자동 탐색 실패 ({today})\n'
-                f'지난 기획전 값으로 폴백했습니다: {OLIVEPICK_CAT}\n'
-                f'오늘 수집된 올영픽이 이번 달 것이 맞는지 확인하세요.'
-            )
-        active_catno = detected_catno or OLIVEPICK_CAT
+            this_month = today.strftime('%Y-%m')
+            if this_month == OLIVEPICK_CAT_MONTH:
+                # 같은 달이면 폴백은 '이번 달 기획전' 이 맞다. 써도 된다.
+                active_catno = OLIVEPICK_CAT
+                print(f'  자동 탐색 실패 — fallback: {OLIVEPICK_CAT} '
+                      f'(같은 달 {OLIVEPICK_CAT_MONTH})')
+                send_alert(
+                    f'[올영픽] dispCatNo 자동 탐색 실패 ({today})\n'
+                    f'같은 달 폴백 값으로 수집했습니다: {OLIVEPICK_CAT}\n'
+                    f'이벤트 목록이 왜 안 열렸는지 확인하세요.'
+                )
+            else:
+                # 달이 다르다. 폴백은 지난달 기획전이고, 그걸 오늘 것으로 넣으면
+                # 틀린 데이터가 조용히 쌓인다. 안 받는 쪽이 낫다 — 비0 으로
+                # 끝나니 스케줄러와 슬랙이 바로 알려 준다.
+                print(f'  ❌ 자동 탐색 실패 — 폴백 {OLIVEPICK_CAT} 은 '
+                      f'{OLIVEPICK_CAT_MONTH} 것이라 {this_month} 에 쓸 수 없다')
+                empty_parts.append('올영픽(폴백 만료)')
+                send_alert(
+                    f'[올영픽] dispCatNo 자동 탐색 실패 ({today})\n'
+                    f'폴백 {OLIVEPICK_CAT} 은 {OLIVEPICK_CAT_MONTH} 기획전이라\n'
+                    f'{this_month} 데이터로 저장하지 않고 건너뛰었습니다.\n'
+                    f'promo_collector.py 의 OLIVEPICK_CAT / OLIVEPICK_CAT_MONTH 를\n'
+                    f'이번 달 값으로 갱신하세요.'
+                )
         time.sleep(1)
 
         # ── 브랜드 이벤트 탐색 ──
@@ -469,22 +668,61 @@ def run():
             print('  셀퓨전씨 이벤트 없음')
         time.sleep(1)
 
-        print('[올영픽] 수집 중...')
-        try:
-            items = fetch_olivepick(session, active_catno)
+        items = []
+        olivepick_done = False
+        # active_catno 가 없다는 건 '믿을 수 있는 dispCatNo 가 없다' 는 뜻이다.
+        # 지난달 기획전을 오늘 것으로 넣느니 안 받는다(위 폴백 만료 분기).
+        attempts = 2 if active_catno else 0
+        print('[올영픽] 수집 중...' if active_catno
+              else '[올영픽] 쓸 수 있는 dispCatNo 가 없어 건너뜀')
+        for attempt in range(attempts):
+            try:
+                items = fetch_olivepick(session, active_catno)
+                olivepick_done = True
+                break
+            except Blocked as e:
+                print(f'  {e}')
+                if attempt == 0:
+                    # 실패한 세션으로 갈아타면 안 된다. 다시 깨우기가 실패해도
+                    # 원래 세션은 (워밍업이 됐던 날이면) 아직 쓸 만한데, 그걸
+                    # 버리고 막힌 새 세션을 쥔 채 오특까지 들고 가게 된다.
+                    new_session, ok = rewarm_after_block()
+                    if ok:
+                        session = new_session
+                        # 다시 깬 세션은 오특 워밍업과 같은 것이다. 여기서
+                        # 살아났으면 오특도 받을 수 있다 — 앞서 적어 둔 '세션
+                        # 워밍업' 차단을 거둬야 오특을 건너뛰지 않는다.
+                        if not warmup_ok:
+                            print('    → 세션이 살아났다. 오특도 다시 받는다')
+                            warmup_ok = True
+                            if '세션 워밍업' in blocked_parts:
+                                blocked_parts.remove('세션 워밍업')
+                        continue
+                blocked_parts.append('올영픽')
+                send_alert(
+                    f'[올영픽 차단] {today}\n'
+                    f'{e}\n'
+                    f'지문 {len(_IMPERSONATE_CHAIN)}개를 다 돌려도 403 입니다.'
+                )
+                break
+            except Exception as e:
+                print(f'  오류: {e}')
+                send_alert(f'[올영픽 수집 오류] {today} 예외 발생\n{e}')
+                empty_parts.append('올영픽(예외)')
+                break
+
+        if olivepick_done:
             print(f'  총 {len(items)}개 상품')
             if items:
                 save_items(conn, 'olivepick', items, our_goods, today)
             else:
-                print('  경고: 상품 없음 — dispCatNo 확인 필요')
+                print('  ❌ 올영픽 0건 — dispCatNo 확인 필요')
+                empty_parts.append('올영픽')
                 send_alert(
                     f'[올영픽 수집 오류] {today} 상품 0건\n'
                     f'이벤트 페이지 URL이 변경되었을 수 있습니다.\n'
                     f'promo_collector.py의 OLIVEPICK_CAT 값을 확인해주세요.'
                 )
-        except Exception as e:
-            print(f'  오류: {e}')
-            send_alert(f'[올영픽 수집 오류] {today} 예외 발생\n{e}')
         time.sleep(2)
 
         # ── 올영픽 월 교체 체크 (매월 1일) ──
@@ -498,24 +736,66 @@ def run():
                 continue
             print(f'[{label}] 수집 중...')
             try:
-                items = fetch_all_hotdeal(session, today_str, flt_cond)
-                print(f'  총 {len(items)}개 상품')
-                if items:
+                items, complete = fetch_all_hotdeal(session, today_str, flt_cond)
+                print(f'  총 {len(items)}개 상품' + ('' if complete else ' (일부)'))
+                if items and not complete:
+                    # 받다 말았다. 저장하지 않는다 — 기존 스냅샷을 일부로 덮지도,
+                    # 거기에 섞어 넣어 같은 순위를 둘씩 만들지도 않는다.
+                    print(f'  ❌ {label} 일부만 받아 저장하지 않았다 ({len(items)}개)')
+                    empty_parts.append(f'{label}(일부)')
+                    send_alert(
+                        f'[{label} 일부만 수집] {today}\n'
+                        f'{len(items)}개까지만 받아 저장하지 않았습니다(정상 20~30개).\n'
+                        f'기존 스냅샷은 그대로입니다.'
+                    )
+                elif items:
                     save_items(conn, ptype, items, our_goods, today)
                 else:
-                    print('  경고: 상품 없음')
+                    print(f'  ❌ {label} 0건')
+                    empty_parts.append(label)
                     send_alert(f'[{label} 수집 오류] {today} 상품 0건\n수동으로 확인이 필요합니다.')
+            except Blocked as e:
+                print(f'  {e}')
+                blocked_parts.append(label)
+                send_alert(f'[{label} 차단] {today}\n{e}')
+            except FetchError as e:
+                print(f'  {e}')
+                empty_parts.append(f'{label}(요청 실패)')
+                send_alert(f'[{label} 수집 오류] {today}\n{e}')
             except Exception as e:
                 print(f'  오류: {e}')
+                empty_parts.append(f'{label}(예외)')
                 send_alert(f'[{label} 수집 오류] {today} 예외 발생\n{e}')
             time.sleep(2)
 
+        # 워밍업이 막혀 건너뛴 오특도 '안 받은 것' 이다. 위 루프는 수집 자체를
+        # 하지 않으니 여기서 따로 센다.
+        if not warmup_ok:
+            for _, label, _ in HOTDEAL_CONDITIONS:
+                blocked_parts.append(label)
+
         print('\n=== 완료 ===')
         revalidate_vercel()
+
+        # 0건·차단을 0(성공)으로 끝내면 작업 스케줄러에는 0x0 으로 남아 아무도
+        # 안 본다. 2026-12-30 08:00·09:10 이 그랬다 — 워밍업도 올영픽도 전부
+        # 403 이라 두 번 다 0건인데 결과는 '성공' 이었고, 파수꾼 ❌ 2건은
+        # 성공 알림 뒤에 묻혔다. 비0 으로 끝내야 _common.ps1 이 실패로 잡고
+        # 슬랙에 '왜' 가 담긴 줄을 보낸다.
+        # ❌ 로 시작해야 _common.ps1 이 이 줄을 슬랙에 그대로 싣는다. 안 그러면
+        # 'FAILED (exit=7)' 만 가고 '왜' 를 보려면 로그를 열어야 한다.
+        if blocked_parts:
+            print(f'\n❌ [실패] 올리브영이 막았다 — {", ".join(blocked_parts)} '
+                  f'(지문 체인 {_IMPERSONATE_CHAIN})')
+            return 7
+        if empty_parts:
+            print(f'\n❌ [실패] 수집 0건 — {", ".join(empty_parts)}')
+            return 8
+        return 0
 
     finally:
         conn.close()
 
 
 if __name__ == '__main__':
-    run()
+    sys.exit(run() or 0)
