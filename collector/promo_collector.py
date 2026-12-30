@@ -232,65 +232,99 @@ def rewarm_after_block():
     return warm_session_retry()
 
 
-def fetch_olivepick_catno(session) -> str | None:
-    """이벤트 목록에서 올영픽 dispCatNo 동적 탐색"""
-    try:
-        r = session.get(EVENT_LIST_URL, headers=_headers(), timeout=20)
-        if r.status_code != 200:
-            # 상태 코드를 삼키면 '자동 탐색 실패' 가 막힌 건지 이벤트 목록이
-            # 바뀐 건지 로그만 보고는 구별할 수 없다. 2026-12-30 이 그랬다.
-            print(f'  올영픽 자동 탐색 HTTP {r.status_code} '
-                  f'(지문 {_impersonate() or "없음"})')
-            return None
-        soup = BeautifulSoup(r.text, 'html.parser')
-        for li in soup.find_all('li'):
-            evtNm_el = li.find('input', {'name': 'evtNm'})
-            if not evtNm_el:
-                continue
-            if any(k in evtNm_el.get('value', '') for k in OLIVEPICK_EVT_KEYWORDS):
-                urlInfo_el = li.find('input', {'name': 'urlInfo'})
-                if urlInfo_el:
-                    m = re.search(r'dispCatNo=([A-Za-z0-9]+)', urlInfo_el.get('value', ''))
-                    if m:
-                        return m.group(1)
-    except Exception as e:
-        print(f'  올영픽 자동 탐색 실패: {e}')
+def recover_session(session, warmup_ok: bool, blocked_parts: list[str]):
+    """403 을 맞은 뒤 지문을 바꿔 세션을 되살린다.
+
+    (세션, warmup_ok, 살아났는지) 를 돌려준다.
+
+    다시 깨우기가 실패하면 원래 세션을 그대로 쥔다 — 실패한 세션으로 갈아타면
+    워밍업이 됐던 날에도 막힌 세션을 들고 오특까지 가게 된다.
+    """
+    new_session, ok = rewarm_after_block()
+    if not ok:
+        return session, warmup_ok, False
+    if not warmup_ok:
+        # 다시 깬 세션은 오특 워밍업과 같은 것이다. 여기서 살아났으면 오특도
+        # 받을 수 있다 — 앞서 적어 둔 '세션 워밍업' 차단을 거둬야 건너뛰지 않는다.
+        print('    → 세션이 살아났다. 오특도 다시 받는다')
+        warmup_ok = True
+        if '세션 워밍업' in blocked_parts:
+            blocked_parts.remove('세션 워밍업')
+    return new_session, warmup_ok, True
+
+
+def fetch_event_list(session):
+    """이벤트 목록 HTML 을 한 번 받아 soup 으로 돌려준다.
+
+    올영픽 dispCatNo 와 셀퓨전씨 이벤트가 같은 페이지에서 나온다. 예전엔 각자
+    한 번씩 받아, 막히는 날 같은 엔드포인트를 두 번 때리고 두 번 다 조용히
+    빈손으로 끝났다.
+
+    403 을 삼키면 안 된다. 삼키면 호출하는 쪽이 '이벤트 목록 구조가 바뀌었다'
+    와 '막혔다' 를 구별하지 못한다 — 2026-12-30 08:00·09:10 이 그랬다.
+    자동 탐색이 403 으로 막혔는데 로그에는 '자동 탐색 실패' 만 남아, 파수꾼은
+    dispCatNo 형식이 바뀐 걸로 읽었다. 실제로는 지문(chrome124)이 막힌 것이고
+    그날 10:51 에 chrome136 으로는 같은 dispCatNo 가 그대로 200 이었다.
+    """
+    r = session.get(EVENT_LIST_URL, headers=_headers(), timeout=20)
+    imp = _impersonate() or '없음'
+    if r.status_code == 403:
+        # 같은 지문으로 다시 때려야 소용없다. 호출한 쪽이 지문을 바꿔 세션을
+        # 다시 깨고 한 번 더 시도한다.
+        raise Blocked(f'이벤트 목록 HTTP 403 (지문 {imp})')
+    if r.status_code != 200:
+        raise FetchError(f'이벤트 목록 HTTP {r.status_code} (지문 {imp})')
+    return BeautifulSoup(r.text, 'html.parser')
+
+
+def parse_olivepick_catno(soup) -> str | None:
+    """이벤트 목록에서 올영픽 dispCatNo 를 찾는다. 못 찾으면 None.
+
+    None 은 '이벤트 목록에 올영픽이 없더라' 는 뜻이다. 막힌 것은 여기 오지
+    않는다 — fetch_event_list 가 Blocked 로 먼저 올린다. 둘을 섞으면 호출하는
+    쪽이 막힌 날에도 폴백으로 조용히 내려간다.
+    """
+    for li in soup.find_all('li'):
+        evtNm_el = li.find('input', {'name': 'evtNm'})
+        if not evtNm_el:
+            continue
+        if any(k in evtNm_el.get('value', '') for k in OLIVEPICK_EVT_KEYWORDS):
+            urlInfo_el = li.find('input', {'name': 'urlInfo'})
+            if urlInfo_el:
+                m = re.search(r'dispCatNo=([A-Za-z0-9]+)', urlInfo_el.get('value', ''))
+                if m:
+                    return m.group(1)
     return None
 
 
-def fetch_brand_events(session) -> list[dict]:
-    """이벤트 목록에서 셀퓨전씨 관련 이벤트 탐색"""
-    try:
-        r = session.get(EVENT_LIST_URL, headers=_headers(), timeout=20)
-        if r.status_code != 200:
-            print(f'  브랜드 이벤트 탐색 HTTP {r.status_code} '
-                  f'(지문 {_impersonate() or "없음"})')
-            return []
-        soup = BeautifulSoup(r.text, 'html.parser')
-        results = []
-        for li in soup.find_all('li'):
-            evtNm_el = li.find('input', {'name': 'evtNm'})
-            title_el = li.find('input', {'name': 'originalTitle'})
-            urlInfo_el = li.find('input', {'name': 'urlInfo'})
-            evt_nm = evtNm_el.get('value', '') if evtNm_el else ''
-            title = title_el.get('value', '') if title_el else ''
-            url_info = urlInfo_el.get('value', '') if urlInfo_el else ''
-            if not (evt_nm or title):
-                continue
-            combined = (evt_nm + ' ' + title).lower()
-            if any(k.lower() in combined for k in BRAND_EVT_KEYWORDS):
-                date_el = li.select_one('.evt_date, .date, [class*="date"]')
-                date_txt = date_el.get_text(strip=True) if date_el else ''
-                results.append({
-                    'evt_nm': evt_nm,
-                    'title': title,
-                    'url': url_info,
-                    'period': date_txt,
-                })
-        return results
-    except Exception as e:
-        print(f'  브랜드 이벤트 탐색 실패: {e}')
-        return []
+def parse_brand_events(soup) -> list[dict]:
+    """이벤트 목록에서 셀퓨전씨 관련 이벤트를 추린다.
+
+    빈 리스트는 '이벤트가 없다' 는 뜻이다. 막힌 날을 [] 로 돌려주면 '셀퓨전씨
+    이벤트 없음' 과 로그가 똑같아져, 진짜 이벤트가 열린 날을 통째로 놓치고도
+    아무도 모른다 — 그래서 막힌 건 여기까지 오지 않는다.
+    """
+    results = []
+    for li in soup.find_all('li'):
+        evtNm_el = li.find('input', {'name': 'evtNm'})
+        title_el = li.find('input', {'name': 'originalTitle'})
+        urlInfo_el = li.find('input', {'name': 'urlInfo'})
+        evt_nm = evtNm_el.get('value', '') if evtNm_el else ''
+        title = title_el.get('value', '') if title_el else ''
+        url_info = urlInfo_el.get('value', '') if urlInfo_el else ''
+        if not (evt_nm or title):
+            continue
+        combined = (evt_nm + ' ' + title).lower()
+        if any(k.lower() in combined for k in BRAND_EVT_KEYWORDS):
+            date_el = li.select_one('.evt_date, .date, [class*="date"]')
+            date_txt = date_el.get_text(strip=True) if date_el else ''
+            results.append({
+                'evt_nm': evt_nm,
+                'title': title,
+                'url': url_info,
+                'period': date_txt,
+            })
+    return results
 
 
 def parse_prd_info(html: str) -> list[dict]:
@@ -604,9 +638,47 @@ def run():
 
         print(f'자사 상품 {len(our_goods)}개 기준\n')
 
+        # ── 이벤트 목록 (올영픽 dispCatNo + 셀퓨전씨 이벤트가 같은 페이지) ──
+        # 막히면 지문을 바꿔 한 번 더. 예전엔 여기서 403 을 삼키고 폴백으로
+        # 내려갔다 — 워밍업·올영픽에는 지문 체인을 달아 놓고 이 자리만 빠져
+        # 있었다. 폴백이 만료된 달이면 올영픽을 통째로 건너뛰고, 셀퓨전씨
+        # 이벤트는 '없음' 으로 찍힌다. 둘 다 다음 지문이면 받을 수 있었다.
+        print('[이벤트 목록] 조회...')
+        evt_soup = None
+        for attempt in range(2):
+            try:
+                evt_soup = fetch_event_list(session)
+                break
+            except Blocked as e:
+                print(f'  {e}')
+                if attempt == 0:
+                    session, warmup_ok, ok = recover_session(
+                        session, warmup_ok, blocked_parts)
+                    if ok:
+                        continue
+                blocked_parts.append('이벤트 목록')
+                send_alert(
+                    f'[이벤트 목록 차단] {today}\n'
+                    f'{e}\n'
+                    f'지문 {len(_IMPERSONATE_CHAIN)}개를 다 돌려도 403 입니다.\n'
+                    f'올영픽 dispCatNo 자동 탐색과 셀퓨전씨 이벤트 탐색을 못 했습니다.'
+                )
+                break
+            except FetchError as e:
+                print(f'  {e}')
+                empty_parts.append('이벤트 목록')
+                send_alert(f'[이벤트 목록 조회 실패] {today}\n{e}')
+                break
+            except Exception as e:
+                print(f'  오류: {e}')
+                empty_parts.append('이벤트 목록(예외)')
+                send_alert(f'[이벤트 목록 조회 오류] {today} 예외 발생\n{e}')
+                break
+        time.sleep(1)
+
         # ── 올영픽 — 자동 탐색 후 fallback ──
         print('[올영픽] dispCatNo 자동 탐색...')
-        detected_catno = fetch_olivepick_catno(session)
+        detected_catno = parse_olivepick_catno(evt_soup) if evt_soup is not None else None
         if detected_catno:
             if detected_catno != OLIVEPICK_CAT:
                 print(f'  새 dispCatNo 감지: {detected_catno} (기존: {OLIVEPICK_CAT})')
@@ -650,22 +722,26 @@ def run():
                 )
         time.sleep(1)
 
-        # ── 브랜드 이벤트 탐색 ──
+        # ── 브랜드 이벤트 탐색 ── (위에서 받아 둔 이벤트 목록을 그대로 쓴다)
         print('[브랜드 이벤트] 셀퓨전씨 이벤트 탐색...')
-        brand_evts = fetch_brand_events(session)
-        if brand_evts:
-            for evt in brand_evts:
-                print(f'  발견: {evt["evt_nm"]} | {evt["title"]} | {evt["period"]}')
-            names = ', '.join(e['evt_nm'] for e in brand_evts)
-            send_alert(
-                f'[셀퓨전씨 이벤트 발견] {today}\n'
-                + '\n'.join(
-                    f'· {e["evt_nm"]} — {e["title"]} ({e["period"]})\n  {e["url"]}'
-                    for e in brand_evts
-                )
-            )
+        if evt_soup is None:
+            # '없음' 이라고 찍으면 안 된다. 못 본 것과 없는 것은 다르다 —
+            # 셀퓨전씨 이벤트가 열린 날이 막힌 날과 겹치면 통째로 놓친다.
+            print('  이벤트 목록을 못 받아 탐색하지 못했다 (없다는 뜻이 아니다)')
         else:
-            print('  셀퓨전씨 이벤트 없음')
+            brand_evts = parse_brand_events(evt_soup)
+            if brand_evts:
+                for evt in brand_evts:
+                    print(f'  발견: {evt["evt_nm"]} | {evt["title"]} | {evt["period"]}')
+                send_alert(
+                    f'[셀퓨전씨 이벤트 발견] {today}\n'
+                    + '\n'.join(
+                        f'· {e["evt_nm"]} — {e["title"]} ({e["period"]})\n  {e["url"]}'
+                        for e in brand_evts
+                    )
+                )
+            else:
+                print('  셀퓨전씨 이벤트 없음')
         time.sleep(1)
 
         items = []
@@ -683,20 +759,9 @@ def run():
             except Blocked as e:
                 print(f'  {e}')
                 if attempt == 0:
-                    # 실패한 세션으로 갈아타면 안 된다. 다시 깨우기가 실패해도
-                    # 원래 세션은 (워밍업이 됐던 날이면) 아직 쓸 만한데, 그걸
-                    # 버리고 막힌 새 세션을 쥔 채 오특까지 들고 가게 된다.
-                    new_session, ok = rewarm_after_block()
+                    session, warmup_ok, ok = recover_session(
+                        session, warmup_ok, blocked_parts)
                     if ok:
-                        session = new_session
-                        # 다시 깬 세션은 오특 워밍업과 같은 것이다. 여기서
-                        # 살아났으면 오특도 받을 수 있다 — 앞서 적어 둔 '세션
-                        # 워밍업' 차단을 거둬야 오특을 건너뛰지 않는다.
-                        if not warmup_ok:
-                            print('    → 세션이 살아났다. 오특도 다시 받는다')
-                            warmup_ok = True
-                            if '세션 워밍업' in blocked_parts:
-                                blocked_parts.remove('세션 워밍업')
                         continue
                 blocked_parts.append('올영픽')
                 send_alert(
