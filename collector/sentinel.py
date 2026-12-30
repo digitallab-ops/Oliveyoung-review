@@ -357,7 +357,8 @@ CHECKS: list[Check] = [
         stage='price', label='가격 수집 신선도',
         sql="SELECT COALESCE(CURRENT_DATE - MAX(recorded_date), 999) FROM price_history",
         threshold=3, mode='max', unit='일 경과',
-        hint='price_collector — 매일 새벽 2시. 차단되면 0건으로 끝난다',
+        hint='price_collector — 매일 새벽 2시·오후 2시. 이번 회차가 통째로 막힌 것은 '
+             '여기 말고 작업 결과로 본다 (차단이면 exit 7 로 끝나 작업이 실패로 남는다)',
     ),
 
     # ── 자사 데이터 완전성 (2026-09-29 발견: 수집기가 자사를 제외하고 있었음) ──
@@ -641,6 +642,13 @@ def run_checks(stage: str | None = None) -> list[dict]:
     conn.autocommit = True
     try:
         with conn.cursor() as cur:
+            # get_conn 은 statement_timeout=0(무한)으로 붙는다. 수집기는 긴 작업이
+            # 있어 그게 맞지만, 파수꾼은 읽기만 하는데도 잠금 하나에 영영 매달릴
+            # 수 있다. 그러면 신호등은 전송에도 종료에도 도달하지 못한다 —
+            # 아무 말 없이 멈춘 감시자가 제일 나쁘다. 걸리면 그 점검만 ⚠️ 로
+            # 떨어지고 나머지는 계속 돈다.
+            cur.execute("SET statement_timeout = '120s'")
+
             for c in targets:
                 try:
                     cur.execute(c.sql)
@@ -737,13 +745,20 @@ def main() -> int:
     # 신호등용. 사람용 출력도 슬랙도 없이 판정 결과만 내보낸다.
     # 빨강이 있어도 0 으로 끝낸다 — 보고하는 게 일이지 실패한 게 아니다.
     if '--json' in sys.argv:
+        # 돌리기로 한 점검 수를 같이 보낸다. 신호등이 '몇 건이 와야 정상인지'를
+        # 자기 쪽에 숫자로 박아 두면 점검을 늘린 날 조용히 어긋난다. 출력이
+        # 잘리거나 점검이 도중에 끊긴 회차를 이 수로 걸러 낸다.
+        # 분류 점검은 결과 수가 상황에 따라 달라서(1~3) 빼고 센다 — 여기 숫자는
+        # '최소 이만큼은 와야 한다' 는 하한이다.
+        expected = len([c for c in CHECKS if stage is None or c.stage == stage])
         rows = run_checks(stage)
         counts = {RED: 0, YELLOW: 0, GREEN: 0}
         for r in rows:
             counts[r['color']] += 1
         # 콘솔 코드페이지에 맡기지 않는다. 기계가 읽는 출력이라 cp949 콘솔에서
         # 한글이 터지면 신호등이 통째로 못 돈다.
-        out = json.dumps({'stage': stage, 'rows': rows, 'counts': counts},
+        out = json.dumps({'stage': stage, 'expected': expected,
+                          'rows': rows, 'counts': counts},
                          ensure_ascii=False)
         sys.stdout.buffer.write(out.encode('utf-8') + b'\n')
         sys.stdout.buffer.flush()

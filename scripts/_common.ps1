@@ -26,16 +26,30 @@ function Exit-Collector {
 }
 
 function Get-Webhook {
-    $line = Get-Content "$REPO\.env" -Encoding UTF8 |
-            Where-Object { $_ -match "^SLACK_WEBHOOK_URL\s*=" } |
-            Select-Object -First 1
+    # .env 가 없으면 Get-Content 가 던진다. 호출부(수집기 알림)는 그걸 안 받으므로
+    # 여기서 삼키고 빈 문자열로 돌려준다 — '웹훅이 없다' 와 같은 취급이다.
+    try {
+        $line = Get-Content "$REPO\.env" -Encoding UTF8 -ErrorAction Stop |
+                Where-Object { $_ -match "^SLACK_WEBHOOK_URL\s*=" } |
+                Select-Object -First 1
+    } catch {
+        return ""
+    }
     if ($line) { return ($line -split "=", 2)[1].Trim() }
     return ""
 }
 
-function Send-Slack([string]$text) {
+# 보냈는지 못 보냈는지를 돌려준다. $true = 전송 성공.
+#
+# 왜 필요한가: 웹훅이 비었거나 URI 가 틀렸거나 망이 끊겨도 Send-Slack 은
+# 조용히 돌아온다. 신호등이 그걸 모르면 '아무도 못 본 보고' 를 성공으로
+# 끝내고, 결국 "안 오는 것 자체가 신호" 라는 이 체계의 전제가 무너진다.
+function Send-SlackResult([string]$text) {
     $url = Get-Webhook
-    if (-not $url) { return }
+    if (-not $url) {
+        Write-Host "[SLACK] 웹훅이 없다 (.env 의 SLACK_WEBHOOK_URL)"
+        return $false
+    }
     try {
         $body = [System.Text.Encoding]::UTF8.GetBytes(
             (ConvertTo-Json @{ text = $text } -Compress)
@@ -47,8 +61,24 @@ function Send-Slack([string]$text) {
         $stream = $req.GetRequestStream()
         $stream.Write($body, 0, $body.Length)
         $stream.Close()
-        $req.GetResponse().Close()
-    } catch {}
+        $resp = $req.GetResponse()
+        $code = [int]$resp.StatusCode
+        $resp.Close()
+        if ($code -lt 200 -or $code -ge 300) {
+            Write-Host "[SLACK] 전송 실패 — HTTP $code"
+            return $false
+        }
+        return $true
+    } catch {
+        Write-Host "[SLACK] 전송 실패 — $_"
+        return $false
+    }
+}
+
+# 기존 호출부(수집기 알림)는 결과를 안 본다. 반환값이 출력 스트림으로 새면
+# 로그와 요약이 더러워지므로 여기서 삼킨다.
+function Send-Slack([string]$text) {
+    $null = Send-SlackResult $text
 }
 
 # ── 작업 스케줄러 상태 ──────────────────────────────────
@@ -60,45 +90,79 @@ function Send-Slack([string]$text) {
 # 우리 작업만 본다. loki_project\cmslab_rival 쪽 CmsLab_*/CMSLab_* 는 남의 것이다.
 $OY_TASK_RE = '^(OY_|CP_|Naver_)'
 
-# 실패로 치지 않는 결과 코드.
+# 그 자체로 정상인 결과 코드. 작업을 가리지 않는다.
 #   0        성공
-#   267009   실행 중            (0x00041301)
-#   267011   아직 실행된 적 없음 (0x00041303)
-#   267014   사용자가 종료함     (0x00041306)
-$OY_OK_CODES = @(0, 267009, 267011, 267014)
+#   267009   실행 중 (0x00041301)
+$OY_OK_CODES = @(0, 267009)
 
-# 4294770688 (0xFFFD0000) 는 상주형(OY_SlackBot 등)에서 늘 나온다.
-# 이걸 실패로 치면 매번 울려서 아무도 안 본다. 따로 적어만 둔다.
-$OY_NOISY_CODES = @(4294770688)
-
-# 비0 이 '고장' 이 아니라 '점검 결과를 알렸다' 는 뜻인 작업들.
-#   OY_Sentinel  — 점검이 하나라도 걸리면 1 로 끝난다. 그 자체로 이미 슬랙에 보낸다.
-#   OY_TaskGuard — 실패를 찾으면 1 로 끝나므로 다음 run 이 자기를 실패로 읽는다.
-#                  자기 꼬리를 무는 보고는 아무도 안 보게 만든다.
-# 신호등(OY_TrafficLight)은 여기 넣지 않는다 — 빨강을 찾아도 0 으로 끝내게
-# 만들어 뒀으므로, 비0 이면 신호등 자신이 깨진 것이고 그건 울려야 한다.
-$OY_SELF_REPORTING = @('OY_Sentinel', 'OY_TaskGuard')
+# '이 작업에서만' 눈감아 줄 코드.
+#
+# ⚠️ 코드만 보고 거르면 안 된다. 0xFFFD0000 은 상주형이 10분마다 자신을 다시
+#    띄우면서 남기는 값인데, 이걸 전역으로 빼 두면 **같은 코드가 수집 작업에서
+#    나와도 조용해진다.** 마찬가지로 OY_Sentinel 을 통째로 빼면 '점검이 걸려서
+#    1' 과 '아예 못 떠서 2147942402' 가 구별되지 않는다. 그래서 작업 이름마다
+#    눈감아 줄 코드를 못 박는다. 여기 적히지 않은 코드는 전부 실패다.
+#
+#   OY_SlackBot  4294770688(0xFFFD0000) — 상주형 재시작. 늘 나온다.
+#   OY_Sentinel  1 — 점검이 하나라도 걸리면 1 로 끝난다. 그 자체로 이미 슬랙에 보낸다.
+#   OY_TaskGuard 1 — 실패를 찾으면 1 로 끝나므로 다음 run 이 자기를 실패로 읽는다.
+#                    자기 꼬리를 무는 보고는 아무도 안 보게 만든다.
+#
+# 신호등(OY_TrafficLight)은 여기 넣지 않는다 — 판정을 마치고 전송까지 됐으면
+# 빨강이어도 0 으로 끝내게 만들어 뒀다. 비0 이면 신호등 자신이 깨진 것이고
+# 그건 울려야 한다 (2=판정 불가, 3=전송 실패).
+$OY_EXPECTED_CODES = @{
+    'OY_SlackBot'  = @(4294770688)
+    'OY_Sentinel'  = @(1)
+    'OY_TaskGuard' = @(1)
+}
 
 function Get-OyTaskStatus {
     <#
     등록된 우리 작업의 마지막 실행 결과.
-    Class: ok / failed / noisy(상주형) / selfreport(스스로 알리는 작업)
+
+    Class
+      ok        정상(0) 또는 실행 중(267009)
+      expected  그 작업에서만 눈감아 주기로 한 코드 ($OY_EXPECTED_CODES)
+      never     267011 — 한 번도 실행된 적 없음
+      killed    267014 — 강제 종료됨
+      disabled  작업이 꺼져 있다 (결과 코드와 무관)
+      failed    그 외 전부
+
+    -Tasks 로 이미 읽어 둔 목록을 넘기면 다시 열거하지 않는다.
+    같은 스크립트 안에서 두 번 열거하면 두 스냅샷이 어긋난다 — 실제로
+    task_guard 에서 둘째 열거만 실패하면 첫 열거가 본 실패가 통째로 사라졌다.
+
+    열거 실패는 숨기지 않고 던진다. '작업이 하나도 없다' 와 '못 읽었다' 를
+    같은 빈 목록으로 돌려주면 둘 다 초록이 된다.
     #>
-    $tasks = @(Get-ScheduledTask -ErrorAction SilentlyContinue |
-               Where-Object { $_.TaskName -match $OY_TASK_RE -and $_.TaskName -notlike 'CmsLab_*' })
-    foreach ($t in $tasks) {
-        $i = $t | Get-ScheduledTaskInfo
-        $code = [int64]$i.LastTaskResult
-        if ($OY_OK_CODES -contains $code)             { $class = 'ok' }
-        elseif ($OY_NOISY_CODES -contains $code)      { $class = 'noisy' }
-        elseif ($OY_SELF_REPORTING -contains $t.TaskName) { $class = 'selfreport' }
-        else                                          { $class = 'failed' }
+    param([object[]]$Tasks)
+
+    if (-not $PSBoundParameters.ContainsKey('Tasks')) {
+        $Tasks = @(Get-ScheduledTask -ErrorAction Stop |
+                   Where-Object { $_.TaskName -match $OY_TASK_RE -and $_.TaskName -notlike 'CmsLab_*' })
+    }
+
+    foreach ($t in $Tasks) {
+        $i = $t | Get-ScheduledTaskInfo -ErrorAction Stop
+        $code  = [int64]$i.LastTaskResult
+        $state = "$($t.State)"
+        $okForThis = $OY_EXPECTED_CODES[$t.TaskName]
+
+        if ($state -eq 'Disabled')              { $class = 'disabled' }
+        elseif ($OY_OK_CODES -contains $code)   { $class = 'ok' }
+        elseif ($okForThis -and ($okForThis -contains $code)) { $class = 'expected' }
+        elseif ($code -eq 267011)               { $class = 'never' }
+        elseif ($code -eq 267014)               { $class = 'killed' }
+        else                                    { $class = 'failed' }
 
         $when = if ($i.LastRunTime) { $i.LastRunTime.ToString('MM-dd HH:mm') } else { '-' }
         [PSCustomObject]@{
             Name    = $t.TaskName
             Code    = $code
+            State   = $state
             LastRun = $i.LastRunTime
+            NextRun = $i.NextRunTime
             When    = $when
             Class   = $class
             Line    = ("{0,-24} {1}  결과={2}" -f $t.TaskName, $when, $code)

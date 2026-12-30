@@ -132,15 +132,39 @@ venv\Scripts\python.exe -m collector.sentinel --no-notify    # 슬랙 발송 없
 | 색 | 언제 | 뜻 |
 |---|---|---|
 | 🔴 | 수집 단계(`rank`·`olivepick`·`review`·`price`·`coupang`·`naver`) 점검이 기준을 넘었다 — 수집량 0건(403/429 차단), 신선도 초과, 시간대 구멍 | 그날 데이터는 **영영 복구되지 않는다**. 지나간 시각의 랭킹은 소급 수집이 안 된다 |
-| 🔴 | 작업 스케줄러에서 그 작업의 마지막 실행이 실패했다 | 이번 차례는 안 돈 것이다 |
+| 🔴 | 작업이 **실패**했다(`failed`) · **꺼져 있다**(`disabled`) · **예정 회차가 안 돌았다** · 다음 실행 예정이 비었거나 지났다 · 4시간 넘게 실행 중이다 · 스케줄러에서 **사라졌다** | 이번 차례는 안 돈 것이다 |
 | 🟡 | 가공 단계(`event`·`ours`·`ai`·`taxonomy`) 점검이 기준을 넘었다 | 고치고 다시 돌리면 복구된다 |
 | 🟡 | `자사 랭킹 이탈`·`자사 순위 급락` — 파이프라인이 아니라 **우리 상품**이 밀린 것 | 수집은 멀쩡하다. 빨강으로 올리면 진짜 장애가 묻힌다 |
 | 🟡 | 통과했지만 기준에서 20%(`NEAR_MARGIN`) 안쪽 | 내일 빨개질 것을 오늘 보여 준다 |
 | 🟡 | 점검 쿼리 자체가 실패해서 판정을 못 했다 | 모르는 것을 초록으로 두지 않는다 |
+| 🟡 | 작업이 한 번도 안 돌았다(267011) · 강제 종료됐다(267014) | 사고는 아니지만 보이게 둔다 |
 | 🟢 | 그 외 | |
 
 **기준 근접(🟡)은 파수꾼 경보를 울리지 않습니다.** 통과는 통과이기 때문입니다 —
 이걸 섞으면 신호등을 켜는 순간 파수꾼이 매일 울립니다(`sentinel.py` 의 `ok` 와 `color` 가 그래서 따로입니다).
+
+#### '안 돈 회차'는 결과 코드로는 안 보입니다
+
+작업이 예정 시각에 아예 뜨지 않으면 `LastTaskResult` 는 **어제 성공한 0 그대로**입니다.
+코드만 보면 초록입니다. 트리거를 해석하는 대신, 지난 회차에 본 '다음 실행 예정'을
+`logs\traffic_light_state.json` 에 적어 두고 이번 회차에 대조합니다. 그 시각이 지났는데
+마지막 실행이 그보다 이르면 그 회차는 안 돈 것입니다. 스케줄을 바꿔도 따라옵니다 —
+단일 출처는 여전히 작업 스케줄러입니다. **첫 회차에는 비교 대상이 없어 이 판정만 쉽니다**
+(메시지에 그렇게 적힙니다).
+
+#### 예외는 작업별로만 둡니다
+
+`_common.ps1` 의 `$OY_EXPECTED_CODES` 는 **작업 이름 → 그 작업에서만 눈감아 줄 코드**입니다.
+
+| 작업 | 눈감아 주는 코드 | 이유 |
+|---|---|---|
+| `OY_SlackBot` | `4294770688` (0xFFFD0000) | 상주형이 10분마다 자신을 다시 띄운다 |
+| `OY_Sentinel` | `1` | 점검이 걸리면 1. 그 자체로 이미 슬랙에 보낸다 |
+| `OY_TaskGuard` | `1` | 실패를 찾으면 1. 자기 꼬리를 무는 보고를 막는다 |
+
+코드만 보고 전역으로 빼면 안 됩니다. 0xFFFD0000 을 전역 예외로 두면 **같은 코드가
+수집 작업에서 나와도 조용해지고**, `OY_Sentinel` 을 통째로 빼면 '점검이 걸려서 1'과
+'아예 못 떠서 2147942402'가 구별되지 않습니다.
 
 ### 쓰는 법
 
@@ -150,20 +174,44 @@ cd C:\loki_project\oliveyounginsight\Ollive0-CellFusionC-Review
 .\scripts\run_traffic_light.ps1           # 슬랙 발송 (+ logs\traffic_light_*.log)
 ```
 
-종료 코드: 빨강을 찾아도 **0** 입니다(보고하는 게 일이지 실패한 게 아님).
-파수꾼을 아예 못 돌렸을 때만 **2** 로 끝나고, 그 사실을 🔴 로 슬랙에 보냅니다.
+**종료 코드 — '모르는 것'과 '아무도 못 본 보고'를 성공과 구별합니다.**
+
+| 코드 | 뜻 |
+|---|---|
+| `0` | 판정을 마쳤고 전송도 됐다. **빨강이어도 0** (보고하는 게 일이지 실패한 게 아님) |
+| `2` | **판정 불가** — 파수꾼이 못 돌았거나(5분 초과 포함), 출력이 깨졌거나 점검 수가 모자라거나, 작업 목록을 못 읽었다. 그 사실을 🔴 로 보낸다 |
+| `3` | 판정은 했는데 **전송에 실패**했다(웹훅 없음·URI 오류·망 끊김·비2xx). 보고는 `logs\traffic_light_*.log` 에만 남는다 |
 
 ### 등록 (아직 안 되어 있음)
+
+**`-RunLevel Highest` 만으로는 실행 계정이 정해지지 않습니다.** 그것만 주면 등록한
+사람의 계정으로 돌고, 그 사람이 로그오프한 밤에는 안 뜹니다. 기존 `OY_*` 작업은 전부
+`SYSTEM / ServiceAccount / Highest` 로 등록돼 있으므로 `New-ScheduledTaskPrincipal` 로
+같은 주체를 만들어 넘깁니다(이때 `Register-ScheduledTask` 에서 `-RunLevel` 은 뺍니다).
 
 ```powershell
 $a = New-ScheduledTaskAction -Execute "powershell.exe" `
      -Argument '-NoProfile -ExecutionPolicy Bypass -File "C:\loki_project\oliveyounginsight\Ollive0-CellFusionC-Review\scripts\run_traffic_light.ps1"'
-$t = New-ScheduledTaskTrigger -Daily -At 10:10
-Register-ScheduledTask -TaskName "OY_TrafficLight" -Action $a -Trigger $t -RunLevel Highest
+$t = New-ScheduledTaskTrigger -Daily -At 10:20
+$p = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
+Register-ScheduledTask -TaskName "OY_TrafficLight" -Action $a -Trigger $t -Principal $p
 ```
 
-10:10 인 이유 — 10:00 `OY_Sentinel` 스윕이 끝난 뒤이고, 그날 02:00 가격 · 06:00 리뷰 ·
-07:00 이벤트 · 08:00 프로모션이 모두 지나간 시각입니다.
+확인:
+
+```powershell
+(Get-ScheduledTask OY_TrafficLight).Principal   # SYSTEM / ServiceAccount / Highest
+```
+
+10:20 인 이유 — 10:00 `OY_Sentinel` 스윕이 끝난 뒤이고, 그날 02:00 가격 · 06:00 리뷰 ·
+07:00 이벤트 · 08:00 프로모션이 모두 지나간 시각입니다. **매시 :10 에 뜨는
+`OY_RankCollector` 와 겹치지 않게** 10분을 비켜 뒀습니다 — 겹치면 '방금 떴다'와
+'안 떴다'를 가르는 유예(`$MISSED_GRACE_MIN` 15분)가 매일 아슬아슬해집니다.
+시각을 옮길 때도 다른 작업의 트리거 시각은 피하세요.
+
+> **컷오버** — `OY_TrafficLight` 는 `cutover_stop.ps1` 의 `$OPTIONAL_TASKS` 에 들어 있습니다.
+> 등록돼 있으면 같이 멈추고, 없으면 울리지 않습니다. 컷오버 중에 돌면 옮기는 중인
+> 옛 DB 를 읽고 '전부 빨강'을 쏘기 때문입니다(읽기만 하므로 덤프는 망치지 않습니다).
 
 > **알림 통수** — 10:00 에 이미 두 통이 갑니다(파수꾼 자체 알림 + `Invoke-Collector` 의 완료/실패 알림).
 > 신호등을 켜면 세 통이 됩니다. 한 통으로 줄이려면 `run_sentinel.ps1` 의
