@@ -275,6 +275,18 @@ def test_blocked_run_stamps_nothing_even_with_empty_products():
     assert conn.stamped == [], conn.stamped
 
 
+def test_empty_product_before_a_block_is_not_stamped():
+    """앞에서는 정상으로 받았지만 run 이 차단으로 접혔다.
+
+    빈 목록을 본 그 시점이 이미 막히기 시작한 때였을 수 있다. 미뤄 둔
+    판정은 버리고 다음 run 이 다시 본다.
+    """
+    code, conn = _run(["ok_new", "really_empty",
+                       "hard_block", "hard_block", "hard_block"], n=5)
+    assert code == CP.EXIT_BLOCKED, code
+    assert conn.stamped == [], conn.stamped
+
+
 # ------------------------------------------- fetch_new_review_ids 의 상태 보고
 
 class FakeRes:

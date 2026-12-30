@@ -256,8 +256,10 @@ def run(minutes: int = 0, limit: int = 0):
         # 0개다 — 그때만 도장을 찍는다. 이게 없으면 리뷰 0개인 상품을 매 run
         # 마다 다시 훑어(상품당 cursor 요청 3회) 쿼터를 깎는다.
         # 한 행도 못 받은 run 이면 소프트 차단일 수 있어 전부 그대로 둔다.
+        # 차단으로 접은 run 도 마찬가지다. 앞에서 정상으로 받았더라도, 빈 목록을
+        # 본 그 시점이 이미 막히기 시작한 때였을 수 있다. 다음 run 이 다시 본다.
         if empty_pending:
-            if site_served:
+            if site_served and not blocked_abort:
                 for gn in empty_pending:
                     _stamp(conn, gn)
                 print(f"\n  빈 목록 {len(empty_pending)}개 — 이 run 의 다른 상품은 "
