@@ -5,7 +5,6 @@ psycopg2-binary==2.9.9
 python-dotenv==1.0.1
 undetected-chromedriver>=3.5.5
 selenium>=4.44.0
-pytrends>=4.9.2
 # openai 가 빠져 있었다. summarizer / coupang_summarizer / daily_brief_generator /
 # naver_collector / detail_page_analyzer 5개가 import 하므로, 이 목록만 보고
 # 새로 설치하면 전부 ImportError 로 죽는다.

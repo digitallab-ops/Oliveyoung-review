@@ -1,6 +1,6 @@
 'use client'
 
-export type Platform = 'oliveyoung' | 'coupang' | 'naver' | 'amazon'
+export type Platform = 'oliveyoung' | 'coupang' | 'naver'
 
 const PLATFORMS: { id: Platform; label: string; flag: string; beta?: boolean }[] = [
   { id: 'oliveyoung', label: '올리브영', flag: '🇰🇷' },

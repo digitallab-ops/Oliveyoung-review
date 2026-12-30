@@ -77,12 +77,6 @@ export default function PlatformShell({
               네이버 쇼핑 · 선케어 시장
             </span>
           )}
-          {platform === 'amazon' && (
-            <span className="inline-flex items-center px-2.5 py-1 rounded-full text-2xs font-semibold
-                           bg-blue-50 text-blue-700 border border-blue-200">
-              Amazon.com · US Market
-            </span>
-          )}
         </div>
         <PlatformSelector value={platform} onChange={setPlatform} />
       </div>
@@ -177,36 +171,6 @@ export default function PlatformShell({
           </section>
           <NaverDashboard />
         </>
-      )}
-
-      {/* 아마존 (준비 중) */}
-      {platform === 'amazon' && (
-        <section className="space-y-6 animate-fade-up">
-          <div className="flex items-center gap-3">
-            <h1 className="text-4xl font-bold text-text-primary tracking-tight leading-tight">
-              Amazon 인사이트<br className="sm:hidden" />
-              <span className="text-text-tertiary font-normal"> US Market</span>
-            </h1>
-            <span className="self-start mt-1.5 px-2 py-0.5 text-xs font-bold rounded-full bg-orange-100 text-orange-600 border border-orange-200">
-              Beta
-            </span>
-          </div>
-          <div className="border border-dashed border-border rounded-xl px-8 py-16 text-center space-y-4">
-            <p className="text-2xl">🇺🇸</p>
-            <p className="text-base font-medium text-text-primary">데이터 수집 중</p>
-            <p className="text-sm text-text-secondary max-w-sm mx-auto leading-relaxed">
-              Amazon.com 리뷰 · 카테고리 순위 · 경쟁사 분석 · 지역별 관심도
-              수집이 시작되면 여기서 확인할 수 있어요.
-            </p>
-            <div className="flex flex-wrap justify-center gap-2 mt-4">
-              {['COSRX', 'Anua', 'Beauty of Joseon', 'TIRTIR', 'isntree'].map(b => (
-                <span key={b} className="px-2.5 py-1 text-xs rounded-full border border-border text-text-tertiary">
-                  vs {b}
-                </span>
-              ))}
-            </div>
-          </div>
-        </section>
       )}
     </div>
   )
