@@ -52,7 +52,16 @@ def rotate_impersonate():
     return _impersonate()
 
 
-class Blocked(Exception):
+class FetchError(Exception):
+    """요청이 실패했다.
+
+    '목록의 끝' 과 반드시 구별해야 한다. 빈 리스트로 돌려주면 페이지네이션이
+    그걸 끝으로 읽고, 2페이지가 500 인 날 1페이지 10개가 그날 전부인 것처럼
+    저장된다 — 26개짜리 정상 스냅샷이 10개로 덮인다.
+    """
+
+
+class Blocked(FetchError):
     """사이트가 막았다(403). 같은 지문으로 다시 때려야 소용없다."""
 
 from bs4 import BeautifulSoup
@@ -144,6 +153,11 @@ OLIVEPICK_URL = 'https://www.oliveyoung.co.kr/store/planshop/getPlanShopDetail.d
 # 2026-12-30 확인: 낡은 500000100019B98 은 200 을 주면서 상품이 0개인 빈 페이지다.
 # 자동 탐색이 막히면(그날 403 으로 막혔다) 폴백마저 0건이라 수집이 통째로 빈다.
 OLIVEPICK_CAT = '500000100019BUL'  # 2026-12 기획전 (이전: 500000100019B98, 2026-11)
+# 이 폴백이 유효한 달. 달이 바뀌면 같은 dispCatNo 는 '지난달 기획전' 이다 —
+# 살아 있으면 200 에 상품도 꽉 차서, 지난달 올영픽을 오늘 것으로 저장하고도
+# 수집량 점검을 통과한다(0건이 아니니까). 2026-08~09 올영픽 두 달 공백이
+# 이 모양이었다. 달이 다르면 폴백을 아예 쓰지 않고 실패로 끝낸다.
+OLIVEPICK_CAT_MONTH = '2026-12'
 
 EVENT_LIST_URL = 'https://www.oliveyoung.co.kr/store/main/getEventList.do'
 OLIVEPICK_EVT_KEYWORDS = ['올영PICK', '올영픽', 'OLIVEYOUNG PICK']
@@ -368,8 +382,8 @@ def fetch_hotdeal_page(session, today_str: str, flt_condition: str, page_idx: in
     if r.status_code == 403:
         raise Blocked(f'오특 HTTP 403 (p{page_idx}, 지문 {_impersonate() or "없음"})')
     if r.status_code != 200:
-        print(f'    p{page_idx}: HTTP {r.status_code}')
-        return []
+        # 빈 리스트로 돌려주면 안 된다. 호출하는 쪽이 '목록의 끝' 으로 읽는다.
+        raise FetchError(f'오특 HTTP {r.status_code} (p{page_idx})')
 
     # 오특은 data-impression 속성으로 파싱 (더 안정적)
     soup = BeautifulSoup(r.text, 'html.parser')
@@ -393,44 +407,80 @@ def fetch_hotdeal_page(session, today_str: str, flt_condition: str, page_idx: in
     return results
 
 
-def fetch_all_hotdeal(session, today_str: str, flt_condition: str) -> list[dict]:
+def fetch_all_hotdeal(session, today_str: str, flt_condition: str) -> tuple[list[dict], bool]:
+    """(받은 것, 끝까지 받았는지) 를 돌려준다.
+
+    두 번째가 False 면 '이게 오늘 전부' 라고 말할 수 없다는 뜻이다. 그날
+    스냅샷을 통째로 갈아 끼우면 안 된다 — 2페이지가 403/500 인 날, 1페이지
+    10개로 26개짜리 정상 스냅샷을 덮게 된다.
+    """
     all_items = []
     for page in range(1, MAX_PAGES + 1):
         try:
             items = fetch_hotdeal_page(session, today_str, flt_condition, page)
-        except Blocked as e:
-            # 중간에 막혔으면 거기까지 받은 건 버리지 않는다. 한 건도 못 받았을
-            # 때만 '차단' 으로 올려보낸다 — 그래야 지문을 바꿔 다시 시도한다.
+        except FetchError as e:
+            # 중간에 끊겼으면 거기까지 받은 건 버리지 않는다. 다만 '완전하지
+            # 않다' 고 분명히 말한다. 한 건도 못 받았을 때만 위로 올려보낸다 —
+            # 그래야 (403 이면) 지문을 바꿔 다시 시도한다.
             if all_items:
-                print(f'    {e} — 여기까지 {len(all_items)}개로 끊는다')
-                break
+                print(f'    {e} — 여기까지 {len(all_items)}개. 끝까지 못 받았다')
+                return all_items, False
             raise
         if not items:
-            break
+            return all_items, True          # 목록의 끝
         all_items.extend(items)
         print(f'    p{page}: {len(items)}개')
         time.sleep(1)
-    return all_items
+
+    # MAX_PAGES 까지 꽉 찼다 — 뒤에 더 있을 수 있다. 정상은 20~30개(3페이지)라
+    # 여기까지 왔으면 이상한 날이다. 완전하다고 단정하지 않는다.
+    print(f'    경고: {MAX_PAGES}페이지를 다 채웠다 — 뒤가 더 있을 수 있다')
+    return all_items, False
 
 
-def save_items(conn, ptype: str, items: list[dict], our_goods: set, today: date):
-    with conn.cursor() as cur:
-        cur.execute(
-            'DELETE FROM promo_items WHERE promo_type = %s AND collected_at = %s',
-            (ptype, today)
-        )
-        for rank, item in enumerate(items, 1):
-            is_ours = item['goods_no'] in our_goods
-            cur.execute("""
-                INSERT INTO promo_items
-                    (promo_type, collected_at, rank_position, goods_no, goods_name, is_ours, category_name)
-                VALUES (%s, %s, %s, %s, %s, %s, %s)
-                ON CONFLICT (promo_type, collected_at, goods_no) DO UPDATE SET
-                    rank_position = EXCLUDED.rank_position,
-                    goods_name    = EXCLUDED.goods_name,
-                    is_ours       = EXCLUDED.is_ours,
-                    category_name = EXCLUDED.category_name
-            """, (ptype, today, rank, item['goods_no'], item['name'], is_ours, item.get('category_name')))
+def save_items(conn, ptype: str, items: list[dict], our_goods: set, today: date,
+               replace: bool = True):
+    """그날 스냅샷을 저장한다.
+
+    replace=True  — 끝까지 받았다. 그날 것을 지우고 새로 넣는다.
+    replace=False — 일부만 받았다. 지우지 않고 받은 것만 덮어쓴다. 모자란
+                    부분은 앞선 실행이 받아 둔 것이 그대로 남는다.
+
+    autocommit 이면 DELETE 가 즉시 확정된다. 뒤이은 INSERT 가 중간에 터지면
+    그날 스냅샷이 사라진 채로 남고, 다시 받을 때까지 그 날짜는 빈 날이 된다.
+    한 트랜잭션으로 묶어 '전부 되거나 전부 안 되거나' 로 만든다.
+    (detail_page_analyzer.py 의 _save_sections 와 같은 방식이다.)
+    """
+    prev_autocommit = conn.autocommit
+    conn.autocommit = False
+    try:
+        with conn.cursor() as cur:
+            if replace:
+                cur.execute(
+                    'DELETE FROM promo_items WHERE promo_type = %s AND collected_at = %s',
+                    (ptype, today)
+                )
+            for rank, item in enumerate(items, 1):
+                is_ours = item['goods_no'] in our_goods
+                cur.execute("""
+                    INSERT INTO promo_items
+                        (promo_type, collected_at, rank_position, goods_no, goods_name, is_ours, category_name)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (promo_type, collected_at, goods_no) DO UPDATE SET
+                        rank_position = EXCLUDED.rank_position,
+                        goods_name    = EXCLUDED.goods_name,
+                        is_ours       = EXCLUDED.is_ours,
+                        category_name = EXCLUDED.category_name
+                """, (ptype, today, rank, item['goods_no'], item['name'], is_ours, item.get('category_name')))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.autocommit = prev_autocommit
+
+    if not replace:
+        print(f'  일부만 받아 덮어쓰기만 했다 ({len(items)}개) — 그날 것을 지우지 않았다')
 
     our_hits = [(i + 1, it) for i, it in enumerate(items) if it['goods_no'] in our_goods]
     if our_hits:
@@ -557,18 +607,37 @@ def run():
                 )
             else:
                 print(f'  dispCatNo 확인: {detected_catno}')
-        else:
+        active_catno = detected_catno
+        if not detected_catno:
             # 조용히 넘어가면 안 된다. 폴백 dispCatNo 는 지난 기획전 것이라
             # 반드시 낡는다. 그게 아직 살아 있으면 '지난달 올영픽' 을 오늘 것으로
             # 수집하고도 수집량 점검은 통과한다 — 0건이 아니기 때문이다.
             # 2026-08~09 올영픽 두 달 공백이 이 모양이었다.
-            print(f'  자동 탐색 실패 — fallback: {OLIVEPICK_CAT}')
-            send_alert(
-                f'[올영픽] dispCatNo 자동 탐색 실패 ({today})\n'
-                f'지난 기획전 값으로 폴백했습니다: {OLIVEPICK_CAT}\n'
-                f'오늘 수집된 올영픽이 이번 달 것이 맞는지 확인하세요.'
-            )
-        active_catno = detected_catno or OLIVEPICK_CAT
+            this_month = today.strftime('%Y-%m')
+            if this_month == OLIVEPICK_CAT_MONTH:
+                # 같은 달이면 폴백은 '이번 달 기획전' 이 맞다. 써도 된다.
+                active_catno = OLIVEPICK_CAT
+                print(f'  자동 탐색 실패 — fallback: {OLIVEPICK_CAT} '
+                      f'(같은 달 {OLIVEPICK_CAT_MONTH})')
+                send_alert(
+                    f'[올영픽] dispCatNo 자동 탐색 실패 ({today})\n'
+                    f'같은 달 폴백 값으로 수집했습니다: {OLIVEPICK_CAT}\n'
+                    f'이벤트 목록이 왜 안 열렸는지 확인하세요.'
+                )
+            else:
+                # 달이 다르다. 폴백은 지난달 기획전이고, 그걸 오늘 것으로 넣으면
+                # 틀린 데이터가 조용히 쌓인다. 안 받는 쪽이 낫다 — 비0 으로
+                # 끝나니 스케줄러와 슬랙이 바로 알려 준다.
+                print(f'  ❌ 자동 탐색 실패 — 폴백 {OLIVEPICK_CAT} 은 '
+                      f'{OLIVEPICK_CAT_MONTH} 것이라 {this_month} 에 쓸 수 없다')
+                empty_parts.append('올영픽(폴백 만료)')
+                send_alert(
+                    f'[올영픽] dispCatNo 자동 탐색 실패 ({today})\n'
+                    f'폴백 {OLIVEPICK_CAT} 은 {OLIVEPICK_CAT_MONTH} 기획전이라\n'
+                    f'{this_month} 데이터로 저장하지 않고 건너뛰었습니다.\n'
+                    f'promo_collector.py 의 OLIVEPICK_CAT / OLIVEPICK_CAT_MONTH 를\n'
+                    f'이번 달 값으로 갱신하세요.'
+                )
         time.sleep(1)
 
         # ── 브랜드 이벤트 탐색 ──
@@ -589,10 +658,14 @@ def run():
             print('  셀퓨전씨 이벤트 없음')
         time.sleep(1)
 
-        print('[올영픽] 수집 중...')
         items = []
         olivepick_done = False
-        for attempt in range(2):
+        # active_catno 가 없다는 건 '믿을 수 있는 dispCatNo 가 없다' 는 뜻이다.
+        # 지난달 기획전을 오늘 것으로 넣느니 안 받는다(위 폴백 만료 분기).
+        attempts = 2 if active_catno else 0
+        print('[올영픽] 수집 중...' if active_catno
+              else '[올영픽] 쓸 수 있는 dispCatNo 가 없어 건너뜀')
+        for attempt in range(attempts):
             try:
                 items = fetch_olivepick(session, active_catno)
                 olivepick_done = True
@@ -602,6 +675,14 @@ def run():
                 if attempt == 0:
                     session, ok = rewarm_after_block()
                     if ok:
+                        # 다시 깬 세션은 오특 워밍업과 같은 것이다. 여기서
+                        # 살아났으면 오특도 받을 수 있다 — 앞서 적어 둔 '세션
+                        # 워밍업' 차단을 거둬야 오특을 건너뛰지 않는다.
+                        if not warmup_ok:
+                            print('    → 세션이 살아났다. 오특도 다시 받는다')
+                            warmup_ok = True
+                            if '세션 워밍업' in blocked_parts:
+                                blocked_parts.remove('세션 워밍업')
                         continue
                 blocked_parts.append('올영픽')
                 send_alert(
@@ -641,10 +722,19 @@ def run():
                 continue
             print(f'[{label}] 수집 중...')
             try:
-                items = fetch_all_hotdeal(session, today_str, flt_cond)
-                print(f'  총 {len(items)}개 상품')
+                items, complete = fetch_all_hotdeal(session, today_str, flt_cond)
+                print(f'  총 {len(items)}개 상품' + ('' if complete else ' (일부)'))
                 if items:
-                    save_items(conn, ptype, items, our_goods, today)
+                    # 끝까지 못 받았으면 그날 것을 지우지 않는다. 앞선 실행이
+                    # 받아 둔 완전한 스냅샷을 일부로 덮으면 안 된다.
+                    save_items(conn, ptype, items, our_goods, today, replace=complete)
+                    if not complete:
+                        empty_parts.append(f'{label}(일부)')
+                        send_alert(
+                            f'[{label} 일부만 수집] {today}\n'
+                            f'{len(items)}개까지만 받았습니다(정상 20~30개).\n'
+                            f'기존 스냅샷은 지우지 않았습니다.'
+                        )
                 else:
                     print(f'  ❌ {label} 0건')
                     empty_parts.append(label)
@@ -653,6 +743,10 @@ def run():
                 print(f'  {e}')
                 blocked_parts.append(label)
                 send_alert(f'[{label} 차단] {today}\n{e}')
+            except FetchError as e:
+                print(f'  {e}')
+                empty_parts.append(f'{label}(요청 실패)')
+                send_alert(f'[{label} 수집 오류] {today}\n{e}')
             except Exception as e:
                 print(f'  오류: {e}')
                 empty_parts.append(f'{label}(예외)')

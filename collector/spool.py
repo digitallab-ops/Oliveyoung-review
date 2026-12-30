@@ -102,15 +102,20 @@ def collect_promos() -> int:
 
     for ptype, label, flt in HOTDEAL_CONDITIONS:
         try:
-            items = fetch_all_hotdeal(s, today_str, flt)
+            # 끝까지 받았는지도 같이 온다. 일부만 받은 걸 그대로 보관해 두면
+            # flush 때 완전한 스냅샷을 일부로 덮는다 — complete 를 같이 적어
+            # 두고, 밀어 넣을 때 replace 로 쓴다.
+            items, complete = fetch_all_hotdeal(s, today_str, flt)
         except Exception as e:
             print(f"  {label} 실패: {str(e).splitlines()[0][:60]}", flush=True)
             continue
         if items:
             _write("promos", f"{today}_{ptype}", {
-                "ptype": ptype, "today": str(today), "items": items})
+                "ptype": ptype, "today": str(today),
+                "items": items, "complete": complete})
             done += 1
-            print(f"  {label} {len(items)}개", flush=True)
+            print(f"  {label} {len(items)}개" + ("" if complete else " (일부)"),
+                  flush=True)
 
     # 브랜드관 이벤트는 그 날짜에만 보이므로 같이 받아 둔다
     try:
@@ -202,8 +207,11 @@ def flush() -> None:
         if p["ptype"] == "brand_events":
             continue            # 전용 저장 경로가 따로 있어 건드리지 않는다
         try:
+            # complete 가 없는 건 이 필드가 생기기 전에 받아 둔 파일이다.
+            # 그때는 끝까지 받은 것만 보관했으니 True 로 본다.
             save_items(conn, p["ptype"], p["items"], our,
-                       date.fromisoformat(p["today"]))
+                       date.fromisoformat(p["today"]),
+                       replace=p.get("complete", True))
             os.replace(os.path.join(d, fn), os.path.join(moved, fn))
             ok += 1
         except Exception as e:
