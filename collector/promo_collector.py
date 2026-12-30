@@ -410,9 +410,9 @@ def fetch_hotdeal_page(session, today_str: str, flt_condition: str, page_idx: in
 def fetch_all_hotdeal(session, today_str: str, flt_condition: str) -> tuple[list[dict], bool]:
     """(받은 것, 끝까지 받았는지) 를 돌려준다.
 
-    두 번째가 False 면 '이게 오늘 전부' 라고 말할 수 없다는 뜻이다. 그날
-    스냅샷을 통째로 갈아 끼우면 안 된다 — 2페이지가 403/500 인 날, 1페이지
-    10개로 26개짜리 정상 스냅샷을 덮게 된다.
+    두 번째가 False 면 '이게 오늘 전부' 라고 말할 수 없다는 뜻이다. 저장하지
+    않고 비0 으로 끝낸다 — 2페이지가 403/500 인 날, 1페이지 10개로 26개짜리
+    정상 스냅샷을 덮게 된다. 섞어 넣는 것도 안 된다(같은 순위가 둘씩 생긴다).
     """
     all_items = []
     for page in range(1, MAX_PAGES + 1):
@@ -438,13 +438,12 @@ def fetch_all_hotdeal(session, today_str: str, flt_condition: str) -> tuple[list
     return all_items, False
 
 
-def save_items(conn, ptype: str, items: list[dict], our_goods: set, today: date,
-               replace: bool = True):
-    """그날 스냅샷을 저장한다.
+def save_items(conn, ptype: str, items: list[dict], our_goods: set, today: date):
+    """그날 스냅샷을 통째로 갈아 끼운다.
 
-    replace=True  — 끝까지 받았다. 그날 것을 지우고 새로 넣는다.
-    replace=False — 일부만 받았다. 지우지 않고 받은 것만 덮어쓴다. 모자란
-                    부분은 앞선 실행이 받아 둔 것이 그대로 남는다.
+    끝까지 받은 것만 여기 온다. 일부만 받은 걸 섞어 넣지 않는다 — 기존 26개에
+    새 10개를 덮어쓰면 1~10위는 새 값, 11~26위는 옛 값이 남아 같은 순위가 둘씩
+    생긴다. 받다 만 건 아예 저장하지 않고 비0 으로 끝내는 쪽이 낫다.
 
     autocommit 이면 DELETE 가 즉시 확정된다. 뒤이은 INSERT 가 중간에 터지면
     그날 스냅샷이 사라진 채로 남고, 다시 받을 때까지 그 날짜는 빈 날이 된다.
@@ -455,11 +454,10 @@ def save_items(conn, ptype: str, items: list[dict], our_goods: set, today: date,
     conn.autocommit = False
     try:
         with conn.cursor() as cur:
-            if replace:
-                cur.execute(
-                    'DELETE FROM promo_items WHERE promo_type = %s AND collected_at = %s',
-                    (ptype, today)
-                )
+            cur.execute(
+                'DELETE FROM promo_items WHERE promo_type = %s AND collected_at = %s',
+                (ptype, today)
+            )
             for rank, item in enumerate(items, 1):
                 is_ours = item['goods_no'] in our_goods
                 cur.execute("""
@@ -478,9 +476,6 @@ def save_items(conn, ptype: str, items: list[dict], our_goods: set, today: date,
         raise
     finally:
         conn.autocommit = prev_autocommit
-
-    if not replace:
-        print(f'  일부만 받아 덮어쓰기만 했다 ({len(items)}개) — 그날 것을 지우지 않았다')
 
     our_hits = [(i + 1, it) for i, it in enumerate(items) if it['goods_no'] in our_goods]
     if our_hits:
@@ -673,8 +668,12 @@ def run():
             except Blocked as e:
                 print(f'  {e}')
                 if attempt == 0:
-                    session, ok = rewarm_after_block()
+                    # 실패한 세션으로 갈아타면 안 된다. 다시 깨우기가 실패해도
+                    # 원래 세션은 (워밍업이 됐던 날이면) 아직 쓸 만한데, 그걸
+                    # 버리고 막힌 새 세션을 쥔 채 오특까지 들고 가게 된다.
+                    new_session, ok = rewarm_after_block()
                     if ok:
+                        session = new_session
                         # 다시 깬 세션은 오특 워밍업과 같은 것이다. 여기서
                         # 살아났으면 오특도 받을 수 있다 — 앞서 적어 둔 '세션
                         # 워밍업' 차단을 거둬야 오특을 건너뛰지 않는다.
@@ -724,17 +723,18 @@ def run():
             try:
                 items, complete = fetch_all_hotdeal(session, today_str, flt_cond)
                 print(f'  총 {len(items)}개 상품' + ('' if complete else ' (일부)'))
-                if items:
-                    # 끝까지 못 받았으면 그날 것을 지우지 않는다. 앞선 실행이
-                    # 받아 둔 완전한 스냅샷을 일부로 덮으면 안 된다.
-                    save_items(conn, ptype, items, our_goods, today, replace=complete)
-                    if not complete:
-                        empty_parts.append(f'{label}(일부)')
-                        send_alert(
-                            f'[{label} 일부만 수집] {today}\n'
-                            f'{len(items)}개까지만 받았습니다(정상 20~30개).\n'
-                            f'기존 스냅샷은 지우지 않았습니다.'
-                        )
+                if items and not complete:
+                    # 받다 말았다. 저장하지 않는다 — 기존 스냅샷을 일부로 덮지도,
+                    # 거기에 섞어 넣어 같은 순위를 둘씩 만들지도 않는다.
+                    print(f'  ❌ {label} 일부만 받아 저장하지 않았다 ({len(items)}개)')
+                    empty_parts.append(f'{label}(일부)')
+                    send_alert(
+                        f'[{label} 일부만 수집] {today}\n'
+                        f'{len(items)}개까지만 받아 저장하지 않았습니다(정상 20~30개).\n'
+                        f'기존 스냅샷은 그대로입니다.'
+                    )
+                elif items:
+                    save_items(conn, ptype, items, our_goods, today)
                 else:
                     print(f'  ❌ {label} 0건')
                     empty_parts.append(label)

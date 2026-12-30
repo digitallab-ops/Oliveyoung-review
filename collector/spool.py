@@ -79,7 +79,7 @@ def collect_rankings() -> int:
 
 def collect_promos() -> int:
     from collector.promo_collector import (
-        OLIVEPICK_CAT, HOTDEAL_CONDITIONS, make_session,
+        OLIVEPICK_CAT, OLIVEPICK_CAT_MONTH, HOTDEAL_CONDITIONS, make_session,
         fetch_olivepick_catno, fetch_olivepick, fetch_all_hotdeal,
         fetch_brand_events)
 
@@ -88,34 +88,50 @@ def collect_promos() -> int:
     s = make_session()
     done = 0
 
+    # 여기 보관한 건 나중에 flush 가 그대로 DB 에 넣는다. 받다 만 것·믿을 수
+    # 없는 것은 아예 보관하지 않는다 — 파일 이름이 날짜+유형이라 나중 실행이
+    # 앞선 완전한 파일을 덮어쓰고, 그게 그대로 그날 스냅샷이 된다.
     try:
-        catno = fetch_olivepick_catno(s) or OLIVEPICK_CAT
-        items = fetch_olivepick(s, catno)
-        if items:
-            _write("promos", f"{today}_olivepick", {
-                "ptype": "olivepick", "today": str(today),
-                "catno": catno, "items": items})
-            done += 1
-            print(f"  올영픽 {len(items)}개", flush=True)
+        catno = fetch_olivepick_catno(s)
+        if not catno:
+            # promo_collector 와 같은 기준이다. 달이 바뀌면 폴백은 지난달
+            # 기획전이라, 그걸 보관해 두면 flush 가 지난달 올영픽을 오늘
+            # 데이터로 넣는다. 같은 달일 때만 폴백을 쓴다.
+            if today.strftime("%Y-%m") == OLIVEPICK_CAT_MONTH:
+                catno = OLIVEPICK_CAT
+                print(f"  올영픽 자동 탐색 실패 — 같은 달 폴백 {catno}", flush=True)
+            else:
+                print(f"  올영픽 건너뜀 — 폴백 {OLIVEPICK_CAT} 은 "
+                      f"{OLIVEPICK_CAT_MONTH} 것이라 쓸 수 없다", flush=True)
+        if catno:
+            items = fetch_olivepick(s, catno)
+            if items:
+                # 올영픽은 한 페이지라 받았으면 그게 전부다.
+                _write("promos", f"{today}_olivepick", {
+                    "ptype": "olivepick", "today": str(today),
+                    "catno": catno, "items": items, "complete": True})
+                done += 1
+                print(f"  올영픽 {len(items)}개", flush=True)
     except Exception as e:
         print(f"  올영픽 실패: {str(e).splitlines()[0][:60]}", flush=True)
 
     for ptype, label, flt in HOTDEAL_CONDITIONS:
         try:
-            # 끝까지 받았는지도 같이 온다. 일부만 받은 걸 그대로 보관해 두면
-            # flush 때 완전한 스냅샷을 일부로 덮는다 — complete 를 같이 적어
-            # 두고, 밀어 넣을 때 replace 로 쓴다.
             items, complete = fetch_all_hotdeal(s, today_str, flt)
         except Exception as e:
             print(f"  {label} 실패: {str(e).splitlines()[0][:60]}", flush=True)
             continue
+        if items and not complete:
+            # 받다 말았다. 보관하지 않는다 — 앞선 실행이 받아 둔 완전한 파일을
+            # 덮어쓰면 그 일부가 그날 전부로 들어간다.
+            print(f"  {label} 일부({len(items)}개)라 보관하지 않음", flush=True)
+            continue
         if items:
             _write("promos", f"{today}_{ptype}", {
                 "ptype": ptype, "today": str(today),
-                "items": items, "complete": complete})
+                "items": items, "complete": True})
             done += 1
-            print(f"  {label} {len(items)}개" + ("" if complete else " (일부)"),
-                  flush=True)
+            print(f"  {label} {len(items)}개", flush=True)
 
     # 브랜드관 이벤트는 그 날짜에만 보이므로 같이 받아 둔다
     try:
@@ -199,6 +215,7 @@ def flush() -> None:
     d = os.path.join(SPOOL, "promos")
     files = sorted(os.listdir(d)) if os.path.isdir(d) else []
     ok = 0
+    skipped = 0
     for fn in files:
         if not fn.endswith(".json.gz"):
             continue
@@ -206,17 +223,23 @@ def flush() -> None:
             p = json.load(f)
         if p["ptype"] == "brand_events":
             continue            # 전용 저장 경로가 따로 있어 건드리지 않는다
+        # save_items 는 그날 것을 지우고 새로 넣는다. 끝까지 받은 파일만
+        # 그래도 된다. complete 가 없는 건 이 필드가 생기기 전에 받아 둔
+        # 파일인데, 그때는 받다 만 것도 그대로 보관했다 — 그걸 믿고 지우면
+        # 완전한 스냅샷이 일부로 바뀐다. 확실하지 않으면 건드리지 않는다.
+        if p.get("complete") is not True:
+            skipped += 1
+            print(f"  {fn} 건너뜀 — 끝까지 받은 파일인지 알 수 없다", flush=True)
+            continue
         try:
-            # complete 가 없는 건 이 필드가 생기기 전에 받아 둔 파일이다.
-            # 그때는 끝까지 받은 것만 보관했으니 True 로 본다.
             save_items(conn, p["ptype"], p["items"], our,
-                       date.fromisoformat(p["today"]),
-                       replace=p.get("complete", True))
+                       date.fromisoformat(p["today"]))
             os.replace(os.path.join(d, fn), os.path.join(moved, fn))
             ok += 1
         except Exception as e:
             print(f"  {fn} 실패: {str(e).splitlines()[0][:70]}", flush=True)
-    print(f"프로모션 {ok}/{len(files)}건 반영")
+    print(f"프로모션 {ok}/{len(files)}건 반영"
+          + (f" · {skipped}건 건너뜀(확인 필요)" if skipped else ""))
     conn.close()
     print(f"\n반영한 파일은 {moved} 로 옮겼다 — 지우지 말고 확인 뒤에 치워라")
 
