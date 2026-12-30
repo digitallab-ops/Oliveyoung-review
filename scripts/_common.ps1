@@ -21,6 +21,11 @@ $global:OY_FAILED = 0
 # 시간 초과는 모듈이 끝까지 못 간 것이라 실패이지 보고가 아니다.
 $global:OY_TIMEOUT = 0
 
+# 마지막으로 돌린 모듈의 종료 코드 그대로. OY_FAILED 는 '몇 건 실패했나' 만 세서
+# 파이썬이 '점검을 끝까지 돌리고 이상을 찾았다(10)' 로 끝난 것과 'traceback 으로
+# 죽었다(1)' 를 구별할 수 없다. 둘을 가르려면 코드 자체가 올라와야 한다.
+$global:OY_LAST_CODE = 0
+
 function Exit-Collector {
     if ($global:OY_FAILED -gt 0) {
         Write-Host "[EXIT] 실패 $($global:OY_FAILED)건 — exit 1"
@@ -366,6 +371,7 @@ function Invoke-CollectorInner([string]$module, [string]$label, [int]$timeoutMin
     $end  = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
     $code = $proc.ExitCode
     if ($timedOut) { $code = 124 }   # 강제 종료된 프로세스의 코드는 믿을 수 없다
+    $global:OY_LAST_CODE = [int]$code
 
     if ($code -ne 0) {
         $global:OY_FAILED++

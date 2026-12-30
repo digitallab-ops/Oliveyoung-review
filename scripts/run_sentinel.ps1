@@ -26,6 +26,12 @@ try {
 # 그런데 비0 이 전부 같은 뜻은 아니다. '점검이 걸렸다'(이미 슬랙에 보냈다) 와
 # '파수꾼이 아예 못 돌았다' 를 같은 1 로 끝내면, 감시자가 죽은 날이 '늘 그렇듯
 # 점검 몇 개 걸렸겠지' 로 읽히고 초록으로 지나간다. 자체 보고만 10 으로 끝낸다.
+#
+# 가르는 근거는 OY_FAILED(몇 건 실패했나)가 아니라 **파이썬이 돌려준 코드 그대로**
+# 다. traceback 으로 죽어도 파이썬은 1 로 끝나는데, OY_FAILED 로만 보면 그것까지
+# '실패 1건' 이라 자체 보고로 새어 나간다. 파수꾼이 제 발로 10 을 돌려줬을 때만
+# 자체 보고로 친다 (collector/sentinel.py 의 SELF_REPORT_EXIT).
 if ($fatal -or [int]$global:OY_TIMEOUT -gt 0) { exit 1 }
-if ([int]$global:OY_FAILED -gt 0) { exit $OY_SELF_REPORT_CODE }
+if ([int]$global:OY_LAST_CODE -eq $OY_SELF_REPORT_CODE) { exit $OY_SELF_REPORT_CODE }
+if ([int]$global:OY_FAILED -gt 0) { exit 1 }
 exit 0

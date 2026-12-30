@@ -13,6 +13,16 @@
 --json 은 신호등(scripts/run_traffic_light.ps1)이 읽는다. 신호등은 점검을
 새로 하지 않는다 — 판정 기준은 아래 CHECKS 한 벌뿐이다.
 
+종료 코드:
+    0   전 항목 통과
+    10  점검을 끝까지 돌렸고 이상을 찾았다 (이미 슬랙에 보냈다)
+    1   그 밖에 — 파이썬이 traceback 으로 죽은 경우가 전부 여기다
+
+10 을 따로 둔 이유: traceback 으로 죽어도 파이썬은 1 로 끝난다. '이상을 찾았다'
+를 1 로 돌려주면 둘이 같은 값이 되고, 파수꾼이 아예 못 돈 날이 '늘 그렇듯 점검
+몇 개 걸렸겠지' 로 읽혀 신호등에서 초록으로 지나간다(scripts/_common.ps1 의
+$OY_SELF_REPORT_CODE 와 같은 값이다).
+
 수집기 안에서:
     from collector.sentinel import verify
     verify('olivepick')
@@ -476,6 +486,11 @@ CHECKS: list[Check] = [
 # 쪽이 복구 안 되는 쪽을 묻어버린다.
 RED, YELLOW, GREEN = 'red', 'yellow', 'green'
 
+# '점검은 끝까지 돌았고 이상을 찾았다' 는 뜻의 종료 코드. 실행 오류(1)와
+# 구별하려고 따로 둔다 — 위 docstring 참고. scripts/_common.ps1 의
+# $OY_SELF_REPORT_CODE 와 같은 값이어야 한다.
+SELF_REPORT_EXIT = 10
+
 # 멈추면 영구 결손인 단계. 나머지(event·ours·ai·taxonomy)는 다시 돌리면 된다.
 COLLECT_STAGES = {'rank', 'olivepick', 'review', 'price', 'coupang', 'naver'}
 
@@ -757,7 +772,9 @@ def main() -> int:
         return 0
 
     ok = verify(stage=stage, notify=not no_notify, quiet=quiet)
-    return 0 if ok else 1
+    # 1 이 아니라 10 이다 — 위 docstring 참고. 여기까지 왔다는 건 점검이
+    # 끝까지 돌았다는 뜻이고, 1 은 traceback 몫으로 비워 둔다.
+    return 0 if ok else SELF_REPORT_EXIT
 
 
 if __name__ == '__main__':
