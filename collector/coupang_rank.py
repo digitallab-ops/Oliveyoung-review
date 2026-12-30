@@ -20,83 +20,31 @@ from db.coupang_schema import get_conn, init_db
 BRAND_QUERY = os.getenv('COUPANG_BRAND', '셀퓨전씨')
 OUR_IDENTIFIERS = [BRAND_QUERY, "cellfusionc", "cell fusion c"]
 
-# 수집 시작 시 DB에서 로드한 자사 product_id 집합 (정확도 우선 체크)
-_our_product_ids: set = set()
-
-# 자사 product_id 를 얼마나 거슬러 올라가 모을지.
+# 자사 판정은 상품명 문자열 하나로만 한다.
 #
-# 창만으로는 오래된 오탐이 안 떨어진다 — 떨어지려면 창 안에 '이름으로' 자사라
-# 판정된 행이 없어야 한다(_load_our_product_ids 참고). 순위는 하루 4번 쌓이므로
-# 30일이면 한 달에 한 번이라도 제대로 된 이름으로 잡힌 상품은 다 들어오고,
-# 이름이 바뀌거나 단종된 상품은 한 달 뒤 빠진다.
-OUR_ID_LOOKBACK_DAYS = 30
+# 한때 여기서 DB 를 먼저 읽었다 — `SELECT product_id FROM products WHERE
+# is_ours = TRUE`. 쿠팡 쪽 products 에는 is_ours 컬럼이 없어서(db/
+# coupang_schema.py) 매 실행 UndefinedColumn 으로 죽었고 except 가 삼켜서
+# 2026-12 한 달(96 run) 내내 '자사 등록 상품 0개 로드'만 찍혔다.
+#
+# 되살리지 않는다. 쿠팡에는 자사 상품을 알려주는 원천이 따로 없다. products
+# 자체가 search_rankings/category_rankings 의 is_ours 행에서 만들어지고
+# (collector/coupang_pipeline.py), 그 is_ours 는 아래 _is_ours 가 찍은 값이다.
+# 무엇을 읽어 오든 결국 상품명 매칭 결과를 한 바퀴 돌려 다시 읽는 것이라
+# 새로 아는 사실이 0 이고, 오히려 한 번 들어온 오탐이 자기가 찍은 값을
+# 근거로 매 실행 되살아난다(쿠팡 product_id 는 판매자가 같은 자리에 다른
+# 상품을 올리면 재활용된다).
+#
+# 못 메우는 구멍은 그대로 남는다: 상품명에 브랜드가 안 들어간 자사 상품
+# (기획세트·재판매 표기)은 못 잡는다. 그건 사람이 등록한 product_id 목록이
+# 있어야 풀린다 — 그 목록이 생기면 그때 여기서 읽으면 된다.
 
 
-def _name_is_ours(product_name: str | None) -> bool:
-    """상품명만 보고 자사인지. 자사 판정의 유일한 '원천' 신호다."""
+def _is_ours(product_name: str | None) -> bool:
+    """상품명만 보고 자사인지."""
     name_l = (product_name or '').lower()
     return any(kw.lower() in name_l for kw in OUR_IDENTIFIERS)
 
-
-def _is_ours(product_id: str, product_name: str) -> bool:
-    if _name_is_ours(product_name):
-        return True
-    # ID 기억은 '이름이 아예 안 잡힌 줄'만 구제한다.
-    #
-    # 이름이 멀쩡히 있는데 타사 이름이면 ID 가 그걸 뒤집지 못한다. 쿠팡
-    # product_id 는 판매자가 같은 자리에 다른 상품을 올리면 그대로 재활용되는데,
-    # 뒤집게 두면 한 번 자사였던 자리가 타사로 바뀐 뒤에도 계속 자사로 남고
-    # coupang_pipeline 이 그 타사 상품의 리뷰까지 자사로 긁어 간다.
-    if (product_name or '').strip():
-        return False
-    return bool(product_id) and product_id in _our_product_ids
-
-
-def _load_our_product_ids(conn) -> set:
-    """최근 순위 기록에서 자사로 판정된 product_id 를 모은다.
-
-    원래는 `SELECT product_id FROM products WHERE is_ours = TRUE` 였는데
-    쿠팡 쪽 products 에는 is_ours 컬럼이 아예 없다(db/coupang_schema.py).
-    그래서 매 실행 UndefinedColumn 으로 죽었고 except 가 삼켜서
-    2026-12 한 달 내내 '자사 등록 상품 0개 로드'만 찍혔다.
-
-    컬럼을 새로 만들어 채우는 건 답이 아니다. 쿠팡에는 자사 상품을 알려주는
-    원천이 따로 없다 — products 자체가 search_rankings/category_rankings 의
-    is_ours 행에서 만들어진다(collector/coupang_pipeline.py). 즉 그 컬럼을
-    백필해 봐야 아래 _is_ours 의 상품명 매칭 결과를 한 번 더 옮겨 적는 것뿐이다.
-    그래서 원천인 순위 테이블을 직접 읽는다.
-
-    남는 쓸모는 하나뿐이고, 그나마 얇다: 상품명 요소가 비어 온 줄을 구제한다.
-    한 번이라도 제대로 된 이름으로 잡힌 product_id 면 그 줄도 자사로 집힌다.
-    다만 이름 추출은 /vp/products/ 링크가 있는 칸에서만 돌고 선택자도
-    `[class*="name"]` 로 넓어서, 이름이 빈 줄 자체가 드물다. 집합이 한 달 내내
-    비어 있던 2026-12 에도 자사 판정 수는 멀쩡했다(run 당 25~35개).
-
-    그리고 정작 이게 못 메우는 구멍이 있다: 상품명에 브랜드가 안 들어간 자사
-    상품(기획세트·재판매 표기)은 여기서도 못 잡는다. 이 집합이 상품명 매칭에서
-    파생되는 한 영원히 못 잡는다 — 그건 사람이 등록한 product_id 목록이
-    있어야 풀린다. 그런 목록이 생기면 이 함수 대신 그걸 읽어야 한다.
-
-    is_ours 만 믿고 읽으면 안 된다 — 그 값에는 이 함수가 돌려준 ID 로
-    판정된 것도 섞여 있어서, 그대로 다시 읽으면 자기가 찍은 값을 근거로
-    자기를 갱신한다. 오탐이 한 번 들어오면 매 실행 스스로 연장돼 영영 안
-    빠진다. 그래서 저장된 상품명을 같이 받아 '이름으로' 자사인 행만 남긴다.
-    이렇게 해야 이 집합이 상품명 매칭의 함수로만 남는다.
-
-    실패하면 삼키지 않고 올린다. 부르는 쪽(run)이 로그를 남기고 이어간다.
-    """
-    with conn.cursor() as cur:
-        cur.execute("""
-            SELECT DISTINCT product_id, product_name FROM (
-                SELECT product_id, product_name FROM search_rankings
-                WHERE is_ours AND rank_date >= CURRENT_DATE - %s
-                UNION ALL
-                SELECT product_id, product_name FROM category_rankings
-                WHERE is_ours AND rank_date >= CURRENT_DATE - %s
-            ) t
-        """, (OUR_ID_LOOKBACK_DAYS, OUR_ID_LOOKBACK_DAYS))
-        return {r['product_id'] for r in cur.fetchall()
-                if _name_is_ours(r['product_name'])}
 
 SEARCH_KEYWORDS = [
     '셀퓨전씨',
@@ -369,7 +317,7 @@ def fetch_search_ranking(driver: uc.Chrome, keyword: str) -> list[dict]:
 
                 name_el = item.select_one('[class*="productNameV2"], [class*="name"]')
                 product_name = name_el.get_text(strip=True) if name_el else ''
-                ours = _is_ours(product_id, product_name)
+                ours = _is_ours(product_name)
 
                 _stash_snapshot(item, href, product_id, product_name, ours, rating_idx)
 
@@ -433,7 +381,7 @@ def fetch_category_ranking(driver: uc.Chrome, cat_name: str, cat_id: str) -> lis
 
                 name_el = item.select_one('[class*="productNameV2"], [class*="name"]')
                 product_name = name_el.get_text(strip=True) if name_el else ''
-                ours = _is_ours(product_id, product_name)
+                ours = _is_ours(product_name)
 
                 _stash_snapshot(item, href, product_id, product_name, ours, rating_idx)
 
@@ -475,7 +423,6 @@ def _is_cat_unchanged(cur, cat_name: str, ranking: list[dict]) -> bool:
 
 
 def run():
-    global _our_product_ids
     rank_hour = datetime.now(timezone.utc).hour
     today = date.today()
     print(f"=== 쿠팡 순위 수집 ({today} UTC {rank_hour:02d}시) ===\n")
@@ -486,20 +433,6 @@ def run():
 
     try:
         init_db(conn=conn)
-        # 못 불러와도 수집은 계속한다(상품명 매칭으로도 대부분 잡힌다).
-        # 다만 조용히 빈 집합으로 넘어가지는 않는다 — 그래서 한 달을 놓쳤다.
-        try:
-            _our_product_ids = _load_our_product_ids(conn)
-        except Exception as e:
-            _our_product_ids = set()
-            print(f"  [경고] 자사 product_id 로드 실패 — 이번 실행은 상품명 매칭만 쓴다: "
-                  f"{type(e).__name__}: {e}")
-        else:
-            print(f"  자사 product_id {len(_our_product_ids)}개 로드 "
-                  f"(최근 {OUR_ID_LOOKBACK_DAYS}일 순위 기록 중 상품명으로 확인된 것)")
-            if not _our_product_ids:
-                print("  [경고] 최근 순위 기록에 자사 상품이 한 건도 없다 — "
-                      "상품명 매칭만으로 판정한다")
         driver = _init_driver()
 
         # ── 검색 순위 ──────────────────────────────
