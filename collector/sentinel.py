@@ -377,12 +377,38 @@ CHECKS: list[Check] = [
         threshold=10, mode='max', unit='개',
         hint='price_collector가 자사를 수집 대상에 포함하는지 확인',
     ),
+    # ingredients_raw IS NULL 은 두 가지를 한 칸에 담는다.
+    #   ① 아직 결론이 안 난 것      — ingredients_fetched_at IS NULL
+    #   ② 결론이 '전성분 없음' 인 것 — 고시는 받았는데 전성분 항목이 없다
+    #                                  (의약외품·기기·패치류. fetched_at 이 찍힌다)
+    # ② 는 고장이 아니라 정상 종료다. 둘을 같이 세면 ② 가 쌓일수록 숫자가
+    # 올라가고, 그걸 임계값을 올려서 덮게 된다 — threshold 15 는 ② 11개를
+    # 삼키려고 부풀린 값이었다. 그 탓에 ① 이 5개 밀려 있는데도 '16개' 라는
+    # 한 숫자에 가려, 2026-12-03 부터 한 달간 같은 실패만 반복되고 무엇이
+    # 걸렸는지는 아무도 볼 수 없었다. ① 만 센다.
+    #
+    # ① 중에서도 갓 등록된 상품은 고시가 빈 채로 올라왔다가 며칠 뒤 채워진다.
+    # 그 며칠까지 세면 신제품이 나올 때마다 헛울린다. 반대로 영영 안 채워지는
+    # 것도 있는데, 수집기는 매일 다시 받아볼 뿐 혼자서는 해소하지 못한다.
+    # 그래서 '몇 개냐' 가 아니라 '며칠째냐' 로 본다.
     Check(
-        stage='ours', label='자사 전성분 누락',
+        stage='ours', label='자사 전성분 장기 미수집 (14일 초과)',
         sql="""SELECT COUNT(*) FROM products
-               WHERE is_competitor = false AND ingredients_raw IS NULL""",
-        threshold=15, mode='max', unit='개',
-        hint='ingredient_collector — 일부 비화장품(패치 등)은 정상적으로 없음',
+               WHERE is_competitor = false
+                 AND ingredients_raw IS NULL
+                 AND ingredients_fetched_at IS NULL
+                 AND first_seen < CURRENT_DATE - 14""",
+        threshold=0, mode='max', unit='개',
+        hint='ingredient_collector — 고시가 빈 채로 한 달 가까이 방치된 것이다. '
+             '올리브영이 고시를 안 올렸는지 상품 페이지에서 직접 확인하라',
+        detail_sql="""SELECT left(goods_name, 44) || ' · '
+                             || (CURRENT_DATE - first_seen)::text || '일째'
+                      FROM products
+                      WHERE is_competitor = false
+                        AND ingredients_raw IS NULL
+                        AND ingredients_fetched_at IS NULL
+                        AND first_seen < CURRENT_DATE - 14
+                      ORDER BY first_seen""",
     ),
     Check(
         stage='ours', label='자사 용량 누락',

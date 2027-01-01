@@ -89,7 +89,7 @@ def run(force: bool = False, ours_only: bool = False, limit: int = 0):
         # ours_only / limit 이 없으면 미수집 전부를 한 번에 돈다. 상품당
         # 1.5~3초라 경쟁사까지 끼면 수백 개 = 수십 분이고, 끝을 예측할 수 없어
         # 작업 스케줄러에 걸 수가 없었다. 실제로 이 수집기는 스케줄이 없고
-        # 손으로만 돌았다 — 파수꾼의 '자사 전성분 누락' 은 울리는데 그걸
+        # 손으로만 돌았다 — 파수꾼의 '자사 전성분 장기 미수집' 은 울리는데 그걸
         # 해소할 자동화가 없는 상태였다. 범위를 끊을 수 있게 둘을 더한다.
         where = [] if force else ['ingredients_fetched_at IS NULL']
         if ours_only:
